@@ -125,4 +125,9 @@ executed in the red state; both probes and rebuild are in this file.
 
 ## §CI
 
-(to be filled after the CI run on this commit)
+CI run **47785957583** on the P4 commit **00d80d4**: **completed success**
+(test / sast / audit). The CI test job ran against a FRESH pgvector
+service with BOTH bootstrap SQL files applied before the suite
+(bootstrap-existing.sql + rls-bootstrap.sql) — the fresh-cluster path
+exercises the same role setup the operator runbook documents, with the
+suite running as rag_app under real RLS.

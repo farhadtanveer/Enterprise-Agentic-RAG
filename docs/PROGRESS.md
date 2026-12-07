@@ -528,6 +528,10 @@ connects as rag_app and startup migration 0007 needs rag_owner to own the
 tables. rag_test is ALREADY bootstrapped (roles from the 2026-11-23 swap,
 rls-bootstrap + 0007 applied this session).
 
+CI confirmed on the P4 commit (00d80d4): run 47785957583 — **test success,
+sast success, audit success** (evidence §CI updated; the CI job exercised
+the fresh-cluster path with BOTH bootstrap SQL files before the suite).
+
 ## EXACT NEXT STEP
 
 **pgvector P4 COMPLETE — STOP and report to Farhad.** The §12.3 checkpoint
