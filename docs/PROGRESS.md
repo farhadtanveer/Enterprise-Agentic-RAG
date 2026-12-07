@@ -549,3 +549,6 @@ closed the admin-overreach hole; the §12.3 checkpoint remains HIS: P5
 declared pin changes) starts only on his go. Mutation targets
 M-V5/M-V6/M-V7 still queued for a consolidated pass. Watch CI on the P4b
 commit; update evidence §CI on confirmation.
+
+CI confirmed on the P4b commit (c826a30): run 47792570035 — **test
+success, sast success, audit success** (evidence §CI updated).

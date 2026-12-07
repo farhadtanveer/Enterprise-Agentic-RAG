@@ -117,4 +117,8 @@ register. All ten Q1 timings and the script are committed for re-runs.
 
 ## §CI
 
-(to be filled after the CI run on this commit)
+CI run **47792570035** on the P4b commit **c826a30**: **completed success**
+(test / sast / audit). The CI job bootstraps a FRESH pgvector service with
+both SQL files and runs the suite as rag_app — the fresh-cluster path now
+includes migration 0008 (conftest upgrades to head as rag_owner before any
+test touches the app-role engine).
