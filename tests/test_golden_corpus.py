@@ -88,10 +88,17 @@ def test_every_expected_document_resolves():
 def test_manifest_pins_sample_doc_paths():
     """The two sample-KB documents enter the scratch DB by REFERENCE to
     their existing uploads/ files (read-only; nothing in uploads/ is
-    created or changed)."""
+    created or changed). The FILE-EXISTENCE proof is NOT asserted here:
+    uploads/ is git-ignored operator data, absent from CI checkouts —
+    the live wrapper (scripts/verify/pgvector-golden.sh) pre-flights it
+    before seeding and records that in the evidence."""
     manifest = _manifest()
     sample_paths = {d["display_name"]: Path(d["storage_path"]) for d in manifest["sample_docs"]}
     assert set(sample_paths) == SAMPLE_DOCS
     for name, path in sample_paths.items():
         assert path.parts[0] == "uploads", f"{name}: storage_path must stay under uploads/"
+    uploads = Path("uploads")
+    if not uploads.is_dir():
+        pytest.skip("uploads/ is operator data, not present in this checkout (CI)")
+    for name, path in sample_paths.items():
         assert path.is_file(), f"{name}: referenced sample file missing: {path}"
