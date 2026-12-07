@@ -12,6 +12,7 @@ from pathlib import Path
 
 import click
 import functools
+import os
 
 from app.core.config import get_settings
 from app.core.db import get_sessionmaker
@@ -294,6 +295,34 @@ def ingest_group(group: str, path: Path) -> None:
         click.echo(f"indexed {path.name} → group document {doc_id} (group {g.name})")
     finally:
         db.close()
+
+
+@cli.command("backfill-chunks")
+@click.option("--dry-run", is_flag=True, help="Print the plan; write nothing.")
+def backfill_chunks_command(dry_run: bool) -> None:
+    """P6 (§8.1): re-embed INDEXED documents from their STORED FILES into
+    document_chunks — never from Pinecone (DECISION #5). Writes run as
+    the OWNER role (ALEMBIC_DATABASE_URL, §5.3 bypass); idempotent per
+    document (replace in one transaction). Skips + reports non-indexed
+    rows and missing files."""
+    from app.core.db import get_sessionmaker
+    from app.services.backfill import backfill_all
+
+    owner_url = os.environ.get("ALEMBIC_DATABASE_URL") or get_settings().database_url
+    db = get_sessionmaker(owner_url)()
+    try:
+        result = backfill_all(db, dry_run=dry_run)
+    finally:
+        db.close()
+    tag = "WOULD backfill" if dry_run else "backfilled"
+    for doc_id, n in result["backfilled"]:
+        click.echo(f"{tag} {doc_id}: {n} chunk(s)")
+    for doc_id, reason in result["skipped"]:
+        click.echo(f"skipped {doc_id}: {reason}")
+    click.echo(
+        f"{'DRY-RUN ' if dry_run else ''}summary: "
+        f"{len(result['backfilled'])} backfilled, {len(result['skipped'])} skipped"
+    )
 
 
 @cli.command("documents-retry-deleting")

@@ -645,6 +645,23 @@ events, --dry-run. Full suite both modes, commit+push+CI, PROGRESS.
 Then P6.2 (corpus+questions), P6.3 (seeder+gate runner), P6.4 (live
 wrapper run → docs/evidence/pgvector-golden.md → STOP).
 
+## 2026-12-07 — pgvector P6.1 DONE (backfill-chunks CLI)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P6.1: app/services/backfill.py + `python -m app.cli backfill-chunks [--dry-run]` — source = stored files + documents rows (NEVER Pinecone, DECISION #5); re-parse via the SAME pipeline (load_file + chunk_documents); owner-role writes (CLI resolves ALEMBIC_DATABASE_URL, §5.3 bypass) with replace-per-document in ONE transaction (idempotent); skip rules status:*/file_missing/parse_failed:<class> reported, never raised (the dev dead-row shapes); content-free chunks_backfilled audit (actor NULL); --dry-run writes nothing. The RLS fail-closed CONTROL pins that the identical rag_app/no-actor write is DENIED — the owner path is required, not theater. | (this commit) | RED first: 9/9 tests failed (module absent). GREEN: **9/9**; full suite **508 passed / 3 skipped** compose AND CI-mode (499 + 9). No live run on dev (DECISION 1 — dev stays clean); the live exercise happens in P6.4's scratch-DB gate. |
+
+## EXACT NEXT STEP
+
+**P6.2** — the committed golden corpus + questions:
+scripts/eval/pgvector_golden/corpus/*.md|txt (~10–12 synthetic docs:
+product specs with model numbers + near-collisions, German/English
+technical notes, a markdown table, cross-doc overlapping vocabulary, ≥2
+GROUP-scope docs) + questions.json (≥20 entries: ≥6 de, ≥3
+model_number, ≥2 table, ≥3 on the two sample-KB docs, org+group
+contexts) + a manifest-validation test (RED first: files absent).
+Then P6.3, P6.4.
+
 ## EXACT NEXT STEP
 
 **Operator: replace the expired OPENAI_API_KEY in .env, then re-run
