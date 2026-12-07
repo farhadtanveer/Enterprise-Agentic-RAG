@@ -552,3 +552,25 @@ commit; update evidence §CI on confirmation.
 
 CI confirmed on the P4b commit (c826a30): run 47792570035 — **test
 success, sast success, audit success** (evidence §CI updated).
+
+## 2026-12-07 — pgvector P5 started: P5.1+P5.2 DONE (merged — atomic contract change)
+
+Task: docs/tasks/pgvector-p5.md (approved). The task file's P5.1 and P5.2
+landed as ONE commit: get_retriever's context refusal cannot go green
+while workflow.py still passes the old dict — dispatch + refusal + graph/
+route wiring are one contract change. Both RED sets were recorded BEFORE
+the implementation; per-step commits continue at P5.3.
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.1+P5.2: vectorstore.py dispatchers (get_retriever(context) refuses None/{}/old-dict, dispatches pinecone→pinecone_retriever(adapter.filter_for) / pgvector→_ContextRetriever ≡ store.search; add_documents/delete_document_vectors dispatch with context — TRANSITIONAL default None until P5.3, declared; legacy bodies renamed _pinecone_*; the dead ids-list return → chunk count) + adapter.filter_for public (the ONLY $in builder) + state access_context (retrieval_filter GONE) + ask(question, access_context) + conversations TX1 = AccessContext(user.id) NO DB read (audiences at search time; revoke ⇒ next search) + legacy chat ORG_ONLY | (this commit) | RED first: P5.1 gates 4/4 (context-as-filter crash; the old dict HONORED — the hole; setting ignored; TypeError on context kwarg), P5.2 gates 10/10 (state shape, the two b4 route pins, all six graph_routing ask calls, M5 fencing). GREEN: full suite **489 passed / 3 skipped** compose AND CI-mode (484 + 5 seam/state gates); the ACL spy pins the CONTEXT and, via the real adapter, the exact audience set. Declared changes 1–5 + the get_sessionmaker test binding are in docs/evidence/pgvector-p5-evidence.md. No new settings/deps; Pinecone still default. |
+
+## EXACT NEXT STEP
+
+**P5.3** — every add/delete caller names its actor (the 10-site table in
+docs/tasks/pgvector-p5.md): fake-store context pins RED first, then wire
+the callers, make the context kwarg REQUIRED (transitional default
+removed — declared), C6/A9.1 ordering pins unchanged green, full suite
+both modes, commit+push+CI, PROGRESS entry. Then P5.4 (pool discipline),
+P5.5 (resolver filter_for deletion + $in-pin rewrites), P5.6 (Pinecone
+quota preflight → live b2.sh + g1.sh).

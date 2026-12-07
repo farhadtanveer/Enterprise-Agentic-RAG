@@ -120,20 +120,60 @@ def get_vectorstore():
 
 
 
-def get_retriever(filter: dict):
-    """Retriever WITH a server-built metadata filter (B4: filter-REQUIRED —
-    §A7: "there is no code path where retrieval runs unfiltered").
-
-    The filter uses Pinecone array semantics: ``read_access`` is per-vector
-    ``["org"]`` or ``[<owner_id>]``, and ``$in`` matches if ANY element
-    matches — i.e. exactly ``scope == org OR owner == me``.
+def pinecone_retriever(filter: dict):
+    """The LEGACY Pinecone retriever path (the $in-dict world — dies at P10
+    with the adapter; P5 renamed it so get_retriever could become the
+    context-shaped seam). The filter uses Pinecone array semantics:
+    ``read_access`` is per-vector ``["org"]`` or ``[<owner_id>]``, and
+    ``$in`` matches if ANY element matches — i.e. exactly
+    ``scope == org OR owner == me``.
     """
     if not filter:
         raise ValueError(
-            "get_retriever requires a server-built ACL filter (§A7) — "
+            "pinecone_retriever requires a server-built ACL filter (§A7) — "
             "unfiltered retrieval is not a code path this application has."
         )
     return get_vectorstore().as_retriever(search_kwargs={"k": settings.top_k, "filter": filter})
+
+
+class _ContextRetriever:
+    """The pgvector leg's retriever shim (§2.3): the graph's seam shape
+    stays ``get_retriever(context).invoke(query)``; on pgvector the invoke
+    IS the store's audience-filtered search (audiences derived in SQL,
+    enforced again by row-level security)."""
+
+    def __init__(self, store, context):
+        self._store = store
+        self._context = context
+
+    def invoke(self, query: str):
+        return self._store.search(query, context=self._context)
+
+
+def get_retriever(context):
+    """Retriever under the caller's AccessContext (P5 seam switch, §2.3;
+    B4's filter-REQUIRED rule carries over — §A7: "there is no code path
+    where retrieval runs unfiltered", and the context IS the filter's
+    source now). Dispatches over the configured backend: the Pinecone
+    adapter renders its $in dict internally (``filter_for`` — its own
+    short resolver session per user-context search); pgvector derives the
+    audiences in SQL behind the shim.
+
+    None, an empty value, or the OLD dict shape are REFUSED: a filter dict
+    at this seam means a caller that bypassed the context contract, and
+    silently honoring it would be a hole, not a compatibility feature."""
+    from app.rag.vector_backend import PgVectorStore, get_vector_store_backend
+    from app.services.access import AccessContext
+
+    if not isinstance(context, AccessContext):
+        raise ValueError(
+            "get_retriever requires a server-built AccessContext (§A7) — "
+            "unfiltered retrieval is not a code path this application has."
+        )
+    backend = get_vector_store_backend()
+    if isinstance(backend, PgVectorStore):
+        return _ContextRetriever(backend, context)
+    return pinecone_retriever(backend.filter_for(context))
 
 
 
@@ -148,9 +188,10 @@ def _chunk_id(doc_id: str, chunk) -> str:
     ).hexdigest()
 
 
-def add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | None, source_name: str,
-                  group_id: str | None = None):
-    """Attach the ACL metadata scheme (§A14.1, G1.2) and index the document's
+def _pinecone_add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | None,
+                            source_name: str, group_id: str | None = None):
+    """The LEGACY Pinecone indexing body (dies at P10 with the adapter):
+    attach the ACL metadata scheme (§A14.1, G1.2) and index the document's
     chunks. read_access tokens are STRICTLY prefixed (DECISION #9 — rag-v2
     verified to hold zero bare-UUID vectors on 2026-11-12):
     org → ["org"], private → ["user:<owner>"], group → ["group:<group>"].
@@ -199,9 +240,30 @@ def add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | None, sour
     return store.add_documents(chunks, ids=ids)
 
 
-def delete_document_vectors(doc_id: str) -> None:
-    """Idempotent delete-by-doc_id (§A9.1: vectors first, rows last — a
-    Pinecone outage leaves the retry safe to repeat)."""
+def add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | None, source_name: str,
+                  group_id: str | None = None, context=None):
+    """Dispatch to the configured backend's add_chunks (P5 seam switch,
+    §2.3; the P4 Protocol carries the actor as ``context`` — the Pinecone
+    adapter ignores it, pgvector enforces the RLS write policy with it).
+    Returns the CHUNK COUNT (the legacy ids-list return was dead — the
+    routes report len(chunks)).
+
+    TRANSITIONAL (declared in both commits): ``context`` defaults to None
+    until P5.3 makes every caller name its actor — then the default is
+    removed and the kwarg is required, exactly like the Protocol."""
+    from app.rag.vector_backend import get_vector_store_backend
+
+    backend = get_vector_store_backend()
+    return backend.add_chunks(
+        list(chunks), doc_id=doc_id, scope=scope, owner_id=owner_id,
+        source_name=source_name, group_id=group_id, context=context,
+    )
+
+
+def _pinecone_delete_document_vectors(doc_id: str) -> None:
+    """The LEGACY Pinecone delete body (dies at P10): idempotent
+    delete-by-doc_id (§A9.1: vectors first, rows last — a Pinecone outage
+    leaves the retry safe to repeat)."""
     try:
         get_vectorstore().index.delete(
             filter={"doc_id": {"$eq": str(doc_id)}},
@@ -209,3 +271,13 @@ def delete_document_vectors(doc_id: str) -> None:
         )
     except NotFoundException:
         logger.info("no vectors for doc %s (empty/unknown namespace) — delete is a no-op", doc_id)
+
+
+def delete_document_vectors(doc_id: str, *, context=None) -> None:
+    """Dispatch to the configured backend's delete_document (P5 seam
+    switch, §2.3; the P4 Protocol carries the actor as ``context``).
+    TRANSITIONAL default None until P5.3 (declared)."""
+    from app.rag.vector_backend import get_vector_store_backend
+
+    backend = get_vector_store_backend()
+    backend.delete_document(doc_id, context=context)

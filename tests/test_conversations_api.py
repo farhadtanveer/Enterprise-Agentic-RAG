@@ -83,7 +83,7 @@ def fake_ask_result(question, **overrides):
 def ok_ask(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        conv_api, "ask", lambda q, retrieval_filter=None: calls.append(q) or fake_ask_result(q)
+        conv_api, "ask", lambda q, access_context=None: calls.append(q) or fake_ask_result(q)
     )
     return calls
 
@@ -361,7 +361,7 @@ def test_chat_failure_stores_error_marker_and_allows_retry(client, db_session, m
     csrf = login(client, "unlucky")
     conv = client.post("/api/conversations", json={}, headers={"X-CSRF-Token": csrf}).json()
 
-    def boom(question, retrieval_filter=None):
+    def boom(question, access_context=None):
         raise RuntimeError(f"pinecone exploded for: {question}")
 
     monkeypatch.setattr(conv_api, "ask", boom)
@@ -387,7 +387,7 @@ def test_chat_failure_stores_error_marker_and_allows_retry(client, db_session, m
     assert "printer" not in f"{ev.event_type}|{ev.route}|{str(ev.details)}"
 
     # (c): retry works once the graph recovers
-    monkeypatch.setattr(conv_api, "ask", lambda q, retrieval_filter=None: fake_ask_result(q))
+    monkeypatch.setattr(conv_api, "ask", lambda q, access_context=None: fake_ask_result(q))
     r = client.post(
         f"/api/conversations/{conv['id']}/messages",
         json={"question": "retry the printer question"},
@@ -416,7 +416,7 @@ def test_no_question_text_in_audit_or_logs_marker_test(client, db_session, caplo
     assert r.status_code == 200
 
     # failure path with the marker inside the exception text
-    def boom(q, retrieval_filter=None):
+    def boom(q, access_context=None):
         raise RuntimeError(f"upstream exploded mentioning {MARKER}")
 
     monkeypatch.setattr(conv_api, "ask", boom)
@@ -512,7 +512,7 @@ def test_tx_discipline_pool_released_during_graph(pg_engine, monkeypatch):
 
         seen = {}
 
-        def fake_ask(question, retrieval_filter=None):
+        def fake_ask(question, access_context=None):
             seen["checkedout"] = get_engine(test_url).pool.checkedout()
             return fake_ask_result(question)
 
@@ -554,9 +554,12 @@ def test_tx_discipline_pool_released_during_graph(pg_engine, monkeypatch):
 
 
 def test_ask_has_no_followup_context_parameter():
-    """D19 is explicitly open — ask() must not grow history/context knobs."""
+    """D19 is explicitly open — ask() must not grow history/conversation
+    knobs. P5 (declared): the ACL kwarg is named access_context now (the
+    WHO of the request, §2.3) — still exactly one question plus one
+    identity parameter, no history parameter."""
     params = set(inspect.signature(workflow_mod.ask).parameters)
-    assert params == {"question", "retrieval_filter"}
+    assert params == {"question", "access_context"}
 
 
 # --- legacy surface untouched (review requirement j) --------------------------------

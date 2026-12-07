@@ -29,7 +29,7 @@ GRAPH_DELAY = 0.15  # seconds — long enough that both requests overlap
 def slow_ask(calls, started_event=None, delay=GRAPH_DELAY):
     """A graph stand-in that is genuinely SLOW — the race window itself."""
 
-    def fake_ask(question, retrieval_filter=None):
+    def fake_ask(question, access_context=None):
         calls.append(question)
         if started_event is not None:
             started_event.set()
@@ -315,7 +315,7 @@ def test_delete_during_failing_graph_also_409_with_audit(
 
     started = threading.Event()
 
-    def failing_ask(question, retrieval_filter=None):
+    def failing_ask(question, access_context=None):
         started.set()
         time.sleep(0.5)
         raise RuntimeError("graph exploded")

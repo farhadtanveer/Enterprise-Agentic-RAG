@@ -2,7 +2,7 @@
 with data-not-instructions framing."""
 import app.rag.workflow as wf
 from app.core.config import get_settings
-from app.services.retrieval import ORG_ONLY_FILTER
+from app.services.access import ORG_ONLY
 from test_graph_routing import _FakeLLM, _FakeRetriever, _FakeTavily
 
 
@@ -16,7 +16,7 @@ def test_web_content_is_fenced_in_grade_and_generate_prompts(monkeypatch):
     monkeypatch.setattr(wf, "get_retriever", lambda filter=None: _FakeRetriever())
     monkeypatch.setattr(wf, "_web_search", _FakeTavily())
 
-    out = wf.ask("What is the latest Teams outage guidance?", retrieval_filter=ORG_ONLY_FILTER)
+    out = wf.ask("What is the latest Teams outage guidance?", access_context=ORG_ONLY)
 
     assert out["source_used"] == "web_search"
     prompts = "\n".join(fake_llm.prompts)

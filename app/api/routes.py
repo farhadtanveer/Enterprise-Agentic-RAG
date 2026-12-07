@@ -20,7 +20,7 @@ from app.services.ingestion import (
 )
 from app.services.audit_events import record_event
 from app.services.ratelimit import SlidingWindowLimiter
-from app.services.retrieval import ORG_ONLY_FILTER
+from app.services.access import ORG_ONLY
 from app.services.validation import display_name_problems
 
 router = APIRouter(prefix="/api")
@@ -55,7 +55,7 @@ def chat(payload: ChatRequest, request: Request, x_api_key: str = Header(default
         started = time.perf_counter()
         # D8/§A7: a static key proves no identity — legacy retrieval is
         # org-only from B4 on (private chunks never match this filter).
-        result = ask(payload.question, retrieval_filter=ORG_ONLY_FILTER)
+        result = ask(payload.question, access_context=ORG_ONLY)
         duration_ms = int((time.perf_counter() - started) * 1000)
         # B5 (C8): NO content audit anywhere — the legacy SQLite writer is
         # removed; every chat is counted content-lessly in audit_events

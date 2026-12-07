@@ -1,0 +1,238 @@
+"""P5: the module seam dispatches (docs/tasks/pgvector-p5.md P5.1/P5.2/P5.4).
+
+app/rag/vectorstore.py keeps its function-level entry points (§2.3 — the
+seam-mocking tests keep their file) but they become DISPATCHERS over the
+P3/P4 adapters:
+
+- get_retriever(context: AccessContext) — the graph's retrieval seam; the
+  argument is the CONTEXT, never a filter dict. The Pinecone leg renders
+  its $in internally (adapter.filter_for — the ONLY place the dict is
+  built); the pgvector leg derives audiences in SQL through a thin
+  retriever shim. None / {} / the OLD dict shape are REFUSED (§A7 fail
+  closed — a dict at this seam means a caller that bypassed the context
+  contract).
+- add_documents(..., context) / delete_document_vectors(doc_id,
+  context=...) — forward to the configured backend's add_chunks/
+  delete_document (the P4 Protocol made the actor mandatory; P5.3 makes
+  the kwarg required on this seam once every caller names its actor —
+  transitional default None until then, DECLARED).
+
+RED before the dispatch exists (recorded in docs/evidence/
+pgvector-p5-evidence.md): get_retriever takes ``filter: dict`` — a
+context is truthy, so it is passed through as the "filter" and the fake's
+$in reader crashes; add_documents/delete_document_vectors raise TypeError
+on the unknown ``context`` kwarg; vector_store="pgvector" is ignored by
+the seam (it still calls the Pinecone factory).
+"""
+from uuid import uuid4
+
+import pytest
+
+from app.services.access import AccessContext, ORG_ONLY
+
+ORG_TEXT = "Seam org chunk: the VPN portal requires MFA."
+ALICE_TEXT = "Seam private chunk for Alice only."
+BOB_TEXT = "Seam private chunk for Bob only."
+GA_TEXT = "Seam group chunk for GA."
+
+
+@pytest.fixture
+def pinecone_fake(monkeypatch):
+    """The fake Pinecone beneath the LEGACY retriever path (the contract
+    suite's fake, re-exported so both seam suites share one behavior)."""
+    from tests.test_vectorstore_contract import _FakeStore
+
+    fake = _FakeStore()
+    import app.rag.vectorstore as vs
+
+    monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def pinecone_backend(monkeypatch, joined_session_factory):
+    """The REAL Pinecone adapter behind the dispatch — filter_for resolves
+    a user context through the resolver on the test engine."""
+    from app.rag import vector_backend
+
+    adapter = vector_backend.PineconeVectorStoreAdapter(
+        session_factory=joined_session_factory
+    )
+    monkeypatch.setattr(vector_backend, "get_vector_store_backend", lambda: adapter)
+    return adapter
+
+
+def _seed_fake(fake, chunks: list[tuple[str, str, list[str]]]):
+    """(doc_id, text, read_access) triples via the fake's own add path."""
+    from langchain_core.documents import Document
+
+    fake.add_documents(
+        [
+            Document(
+                page_content=text,
+                metadata={"doc_id": doc_id, "read_access": tokens,
+                          "scope": "org" if tokens == ["org"] else "private",
+                          "source": f"{doc_id}.md"},
+            )
+            for doc_id, text, tokens in chunks
+        ],
+        ids=[f"{doc_id}-0" for doc_id, _, _ in chunks],
+    )
+
+
+def _doc_ids(docs):
+    return {str(d.metadata["doc_id"]) for d in docs}
+
+
+def test_get_retriever_user_context_is_audience_filtered(
+        pinecone_fake, pinecone_backend):
+    """get_retriever(AccessContext(user)) ≡ backend.search(q, context):
+    the seam and the store agree, and the audience boundary holds."""
+    alice = uuid4()
+    bob = uuid4()
+    _seed_fake(pinecone_fake, [
+        ("org", ORG_TEXT, ["org"]),
+        ("alice", ALICE_TEXT, [f"user:{alice}"]),
+        ("bob", BOB_TEXT, [f"user:{bob}"]),
+    ])
+    ctx = AccessContext(user=alice)
+    from app.rag import vectorstore as vs
+
+    seam_docs = vs.get_retriever(ctx).invoke("q")
+    store_docs = pinecone_backend.search("q", context=ctx, k=10)
+    assert _doc_ids(seam_docs) == _doc_ids(store_docs) == {
+        "org", "alice",
+    }, "the seam must be exactly the store's audience-filtered search"
+
+
+def test_get_retriever_org_only_and_refusals(pinecone_fake, pinecone_backend):
+    """ORG_ONLY sees org only; None / {} / the OLD dict shape are refused
+    (§A7 — a dict at the context seam is a caller that bypassed the
+    contract, not a legal filter)."""
+    from app.rag import vectorstore as vs
+
+    _seed_fake(pinecone_fake, [("org", ORG_TEXT, ["org"])])
+    assert _doc_ids(vs.get_retriever(ORG_ONLY).invoke("q")) == {"org"}
+    with pytest.raises(ValueError, match="AccessContext"):
+        vs.get_retriever(None)
+    with pytest.raises(ValueError, match="AccessContext"):
+        vs.get_retriever({})
+    with pytest.raises(ValueError, match="AccessContext"):
+        vs.get_retriever({"read_access": {"$in": ["org"]}})
+
+
+def test_get_retriever_pgvector_leg(db_session, admin_session, monkeypatch,
+                                    joined_session_factory):
+    """vector_store="pgvector" → the seam returns the PgVectorStore-backed
+    retriever; the invoke contract equals the store's context search, and
+    the audience boundary holds through REAL row-level security (the same
+    world shape as the RLS suite: org + alice-private + GA group)."""
+    from sqlalchemy import text
+
+    from app.core.config import get_settings
+    from app.rag import vector_backend
+    from app.rag import vectorstore as vs
+    from tests.test_vectorstore_contract import _FakeStore, _HashEmbedder
+
+    monkeypatch.setattr(get_settings(), "vector_store", "pgvector")
+    monkeypatch.setattr(vs, "get_embeddings", lambda: _HashEmbedder())
+    # the store the dispatch builds resolves its sessions through the
+    # module-level get_sessionmaker — bind it to the test engine (the H8
+    # DATABASE_URL sentinel would fail loudly instead). get_sessionmaker's
+    # contract: calling it yields a SESSION FACTORY — hence the inner call.
+    monkeypatch.setattr(vector_backend, "get_sessionmaker",
+                        lambda url=None: joined_session_factory())
+    # stay offline whatever the dispatch does today (RED: it ignores the
+    # setting and would hit the Pinecone factory)
+    monkeypatch.setattr(vs, "get_vectorstore", lambda: _FakeStore())
+
+    alice = admin_session.execute(
+        text("INSERT INTO users (username, password_hash, role, is_active,"
+             " must_change_password) VALUES ('seam-alice', 'x', 'user', true,"
+             " false) RETURNING id")).scalar_one()
+    ga = admin_session.execute(
+        text("INSERT INTO groups (name, kind, is_active) VALUES ('seam-ga',"
+             " 'department', true) RETURNING id")).scalar_one()
+    qvec = "[" + ",".join(["0.1"] * 1536) + "]"
+    ids = {}
+    for key, sql, params in [
+        ("org", "INSERT INTO documents (scope, display_name, storage_path, checksum,"
+                " size_bytes, status) VALUES ('org', 'seam-org.md', 'x', :c, 1,"
+                " 'indexed') RETURNING id", {"c": uuid4().hex}),
+        ("alice_priv", "INSERT INTO documents (scope, owner_id, display_name,"
+                       " storage_path, checksum, size_bytes, status) VALUES"
+                       " ('private', :o, 'seam-alice.md', 'x', :c, 1, 'indexed')"
+                       " RETURNING id", {"o": str(alice), "c": uuid4().hex}),
+        ("ga_doc", "INSERT INTO documents (scope, group_id, display_name,"
+                   " storage_path, checksum, size_bytes, status) VALUES ('group',"
+                   " :g, 'seam-ga.md', 'x', :c, 1, 'indexed') RETURNING id",
+         {"g": str(ga), "c": uuid4().hex}),
+    ]:
+        ids[key] = admin_session.execute(text(sql), params).scalar_one()
+    admin_session.execute(text(
+        "INSERT INTO group_memberships (group_id, user_id, role)"
+        " VALUES (:g, :u, 'member')"), {"g": str(ga), "u": str(alice)})
+    for key, content in [("org", ORG_TEXT), ("alice_priv", ALICE_TEXT),
+                         ("ga_doc", GA_TEXT)]:
+        admin_session.execute(text(
+            "INSERT INTO document_chunks (document_id, chunk_index, content,"
+            " embedding, embedding_model) VALUES (:d, 0, :c, CAST(:v AS vector),"
+            " 'text-embedding-3-small')"),
+            {"d": str(ids[key]), "c": content, "v": qvec})
+    admin_session.commit()
+
+    org_docs = vs.get_retriever(ORG_ONLY).invoke("q")
+    assert _doc_ids(org_docs) == {str(ids["org"])}
+
+    alice_docs = vs.get_retriever(AccessContext(user=alice)).invoke("q")
+    assert _doc_ids(alice_docs) == {str(ids["org"]), str(ids["alice_priv"]),
+                                    str(ids["ga_doc"])}
+
+
+def test_add_and_delete_dispatch_to_the_configured_backend(monkeypatch):
+    """add_documents/delete_document_vectors forward to the CONFIGURED
+    adapter's add_chunks/delete_document with the caller's context; the
+    legacy ids-list return dies with the dispatch (the chunk count is the
+    contract — routes use len(chunks))."""
+    from app.rag import vector_backend
+    from app.rag import vectorstore as vs
+
+    calls = []
+
+    class _SpyBackend:
+        def add_chunks(self, chunks, **kwargs):
+            calls.append(("add_chunks", list(chunks), kwargs))
+            return len(chunks)
+
+        def delete_document(self, doc_id, **kwargs):
+            calls.append(("delete_document", str(doc_id), kwargs))
+
+    monkeypatch.setattr(vector_backend, "get_vector_store_backend",
+                        lambda: _SpyBackend())
+    n = vs.add_documents(
+        [type("C", (), {"page_content": "x", "metadata": {}})()],
+        doc_id="doc-1", scope="org", owner_id=None, source_name="x.md",
+        group_id=None, context=ORG_ONLY,
+    )
+    assert n == 1
+    vs.delete_document_vectors("doc-1", context=ORG_ONLY)
+    assert [c[0] for c in calls] == ["add_chunks", "delete_document"]
+    assert calls[0][2]["context"] is ORG_ONLY
+    assert calls[1][2]["context"] is ORG_ONLY
+    assert calls[0][2]["doc_id"] == "doc-1"
+
+
+# --- P5.2: the graph state carries the AccessContext ------------------------
+# (the route-arrival pins are the P5 forms of test_documents_b4's
+# authenticated/legacy chat pins — converted THERE, red-first against the
+# unwired routes; the state-shape gate lives here.)
+
+
+def test_state_carries_access_context_not_a_filter_dict():
+    """§2.3: AgentState.retrieval_filter (a Pinecone $in dict) is GONE —
+    the state carries access_context: Optional[AccessContext]. The key
+    says what it is; nothing Pinecone-shaped crosses the seam."""
+    from app.rag.state import AgentState
+
+    assert "access_context" in AgentState.__annotations__
+    assert "retrieval_filter" not in AgentState.__annotations__

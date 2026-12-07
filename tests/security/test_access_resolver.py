@@ -241,10 +241,15 @@ def isolated_vectors():
     }
 
 
-def test_full_chat_path_group_isolation(db_session, client, monkeypatch, isolated_vectors):
+def test_full_chat_path_group_isolation(db_session, client, monkeypatch,
+                                        isolated_vectors, joined_session_factory):
     """A (member of G1) asks; B (member of G2 only) asks the SAME question.
     B's answer/citations must never contain the G1 chunk; A's must. The LLM
-    is stubbed (route kb, grade good); the store is the fake index."""
+    is stubbed (route kb, grade good); the store is the fake index.
+
+    P5: the audiences are derived at SEARCH time by the adapter's own
+    session — bound to the test engine here (module-level get_sessionmaker)."""
+    from app.rag import vector_backend
     from app.rag import vectorstore as vs
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
@@ -258,6 +263,8 @@ def test_full_chat_path_group_isolation(db_session, client, monkeypatch, isolate
 
     fake = FakeStore(FakeIndex(isolated_vectors))
     monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
+    monkeypatch.setattr(vector_backend, "get_sessionmaker",
+                        lambda url=None: joined_session_factory())
 
     class FakeLLM:
         prompts = []

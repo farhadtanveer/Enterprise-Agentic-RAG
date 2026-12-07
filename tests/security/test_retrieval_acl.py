@@ -22,6 +22,7 @@ tests/test_documents_b4.py. What this module proves, on the FULL chat path
 - fail closed: vectors with NO read_access key match nothing;
 - delete-by-doc_id cannot touch another document's chunks.
 """
+import uuid
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -126,30 +127,45 @@ def _stub_db():
         def execute(self, *a, **kw):
             return _no_memberships_result()
 
+        def close(self):
+            pass  # the adapter's finally closes its short session (§A8)
+
     return _DB()
 
 
-def test_user_b_full_chat_path_never_sees_a_private_chunks(client, db_session, monkeypatch):
+def test_user_b_full_chat_path_never_sees_a_private_chunks(
+        client, db_session, monkeypatch, joined_session_factory):
     """B asks A's question through the FULL chat path (API send_message →
-    ask() → real route_question → retrieve_kb → filtered retriever →
+    ask() → real route_question → retrieve_kb → context-filtered retriever →
     grade → generate_from_kb). The LLM is stubbed to always route to KB and
     grade 'good'; the vector store is the Pinecone-faithful fake. A's
-    private chunk would rank FIRST if the filter leaked — B's answer and
-    citations must never reference it, and the legacy untagged chunk must
-    be invisible (fail closed)."""
+    private chunk would rank FIRST if the context leaked a wider identity —
+    B's answer and citations must never reference it, and the legacy
+    untagged chunk must be invisible (fail closed).
+
+    P5 (declared): the spy receives the ACCESS CONTEXT (§2.3); the exact
+    audience rendering it produces is pinned through the adapter — the
+    same set the old $in pin asserted."""
+    from app.rag import vector_backend
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
+    from app.services.access import AccessContext
 
     vectors, _owner_a = seed_vectors()
     fake = FakeStore(FakeIndex(vectors))
     monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
+    # the adapter the dispatch builds resolves audiences through the
+    # module-level get_sessionmaker — bind it to the test engine (calling
+    # it yields the session factory; calling THAT yields a session)
+    monkeypatch.setattr(vector_backend, "get_sessionmaker",
+                        lambda url=None: joined_session_factory())
 
     captured = {}
     real_get_retriever = wf.get_retriever  # workflow.py bound its own reference
 
-    def spy_get_retriever(filter):
-        captured["filter"] = filter
-        return real_get_retriever(filter)
+    def spy_get_retriever(context):
+        captured["context"] = context
+        return real_get_retriever(context)
 
     monkeypatch.setattr(wf, "get_retriever", spy_get_retriever)
 
@@ -187,9 +203,14 @@ def test_user_b_full_chat_path_never_sees_a_private_chunks(client, db_session, m
     assert r.status_code == 200, r.text
     body = r.json()
 
-    # the retriever received exactly B's server-built resolver filter
-    assert captured["filter"] == DbAccessResolver(db_session).filter_for(bob)
-    assert captured["filter"]["read_access"]["$in"] == ["org", f"user:{bob.id}"]
+    # the retriever received exactly B's server-built context, and that
+    # context renders to EXACTLY B's audiences (the old $in pin's set)
+    from app.services.access import AccessContext
+
+    assert captured["context"] == AccessContext(user=bob.id)
+    rendered = vector_backend.PineconeVectorStoreAdapter(
+        session_factory=joined_session_factory).filter_for(captured["context"])
+    assert rendered == {"read_access": {"$in": ["org", f"user:{bob.id}"]}}
 
     everything = body["content"] + "".join(body["trace"]) + str(body["citations"])
     assert "250k" not in everything, "A's private chunk content leaked to B"
@@ -200,10 +221,14 @@ def test_user_b_full_chat_path_never_sees_a_private_chunks(client, db_session, m
     assert any(ORG_TEXT in p for p in captured["prompts"])
 
 
-def test_retriever_receives_caller_filter_not_a_blessed_one(monkeypatch):
-    """Direct proof at the graph node level: retrieve_kb passes the state's
-    filter to get_retriever — B's filter excludes A's chunk; with A's own
-    filter the chunk IS returned (the fake mirrors Pinecone $in)."""
+def test_retriever_receives_caller_context_not_a_blessed_one(monkeypatch):
+    """Direct proof at the graph node level (P5, declared): retrieve_kb
+    passes the state's ACCESS CONTEXT to get_retriever — B's context
+    excludes A's chunk; with A's own context the chunk IS returned (the
+    adapter renders the $in; the fake mirrors Pinecone)."""
+    from app.rag import vector_backend
+    from app.services.access import AccessContext
+
     vectors, owner_a = seed_vectors()
     fake_index = FakeIndex(vectors)
 
@@ -227,15 +252,21 @@ def test_retriever_receives_caller_filter_not_a_blessed_one(monkeypatch):
             return _R()
 
     monkeypatch.setattr(vs, "get_vectorstore", lambda: _Store(fake_index))
-    state = {"current_query": "q", "retrieval_filter": DbAccessResolver(
-        _stub_db()).filter_for(_stub_user(str(uuid4())))}  # B — nobody special
-    docs = vs.get_retriever(state["retrieval_filter"]).invoke("q")
+    # the adapter resolves a user context through the resolver in ITS OWN
+    # session — bind it to the stub (no memberships ⇒ org + user token)
+    monkeypatch.setattr(
+        vector_backend, "get_vector_store_backend",
+        lambda: vector_backend.PineconeVectorStoreAdapter(
+            session_factory=lambda: _stub_db()),
+    )
+    state = {"current_query": "q",
+             "access_context": AccessContext(user=uuid4())}  # B — nobody special
+    docs = vs.get_retriever(state["access_context"]).invoke("q")
     assert [d.page_content for d in docs] == [ORG_TEXT]  # A's chunk + legacy excluded
 
-    # A themselves DO see it — proving the exclusion came from the filter,
+    # A themselves DO see it — proving the exclusion came from the context,
     # not from the fake being rigged
-    docs_a = vs.get_retriever(DbAccessResolver(_stub_db()).filter_for(
-        _stub_user(owner_a))).invoke("q")
+    docs_a = vs.get_retriever(AccessContext(user=uuid.UUID(owner_a))).invoke("q")
     assert A_PRIVATE_TEXT in [d.page_content for d in docs_a]
 
 

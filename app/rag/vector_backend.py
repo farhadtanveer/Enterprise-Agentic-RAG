@@ -102,7 +102,11 @@ class PineconeVectorStoreAdapter:
     def __init__(self, session_factory=None):
         self.session_factory = session_factory or get_sessionmaker
 
-    def _pinecone_filter(self, context: AccessContext) -> dict:
+    def filter_for(self, context: AccessContext) -> dict:
+        """The context rendered as the Pinecone $in dict — the ONLY place
+        the dict is built (P5 seam switch, §2.3). ORG_ONLY needs no DB; a
+        user context resolves through the resolver in THIS adapter's OWN
+        short session (checked out → one SELECT → closed, §A8)."""
         if context is None:
             raise ValueError(
                 "search requires an AccessContext (§A7 — unfiltered "
@@ -126,7 +130,7 @@ class PineconeVectorStoreAdapter:
         # checks); RLS (P4+) makes the context load-bearing on pgvector.
         import app.rag.vectorstore as vs
 
-        vs.add_documents(
+        vs._pinecone_add_documents(
             list(chunks), doc_id=str(doc_id), scope=scope,
             owner_id=str(owner_id) if owner_id else None,
             source_name=source_name,
@@ -137,12 +141,12 @@ class PineconeVectorStoreAdapter:
     def delete_document(self, doc_id, *, context) -> None:
         import app.rag.vectorstore as vs
 
-        vs.delete_document_vectors(str(doc_id))
+        vs._pinecone_delete_document_vectors(str(doc_id))
 
     def search(self, query_text, *, context, k=None):
         import app.rag.vectorstore as vs
 
-        docs = vs.get_retriever(self._pinecone_filter(context)).invoke(query_text)
+        docs = vs.pinecone_retriever(self.filter_for(context)).invoke(query_text)
         return docs[:k] if k is not None else docs
 
     def copy_chunks(self, source_doc_id, target_doc_id) -> int:

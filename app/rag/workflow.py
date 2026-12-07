@@ -79,7 +79,7 @@ def route_after_router(state: AgentState) -> Literal["retrieve_kb", "direct_answ
     return "retrieve_kb" if state["source_used"] == "kb" else "direct_answer"
 
 def retrieve_kb(state: AgentState):
-    docs = get_retriever(state.get("retrieval_filter")).invoke(state["current_query"])
+    docs = get_retriever(state.get("access_context")).invoke(state["current_query"])
     return {"kb_docs": docs, "trace": add_trace(state, f"Private KB retrieval → {len(docs)} chunks")}
 
 def grade_kb(state: AgentState):
@@ -286,10 +286,11 @@ class TokenUsageCollector(BaseCallbackHandler):
         }
 
 
-def ask(question: str, retrieval_filter: dict | None = None) -> dict:
-    """Run the graph. ``retrieval_filter`` is built server-side from the
-    session user (§A7) — never from client input; None keeps today's
-    unfiltered behavior until B4 turns the ACL on."""
+def ask(question: str, access_context: "AccessContext | None" = None) -> dict:
+    """Run the graph. ``access_context`` is the backend-agnostic identity
+    seam (P5, §2.3): AccessContext(user=<id>) for authenticated chat,
+    ORG_ONLY for the legacy path — built server-side from the session
+    (§A7), never from client input."""
     usage = TokenUsageCollector()
     initial: AgentState = {
         "question": question,
@@ -303,7 +304,7 @@ def ask(question: str, retrieval_filter: dict | None = None) -> dict:
         "retry_count": 0,
         "trace": [],
         "citations": [],
-        "retrieval_filter": retrieval_filter,
+        "access_context": access_context,
     }
     result = agent_graph.invoke(initial, config={"callbacks": [usage]})
     result["token_usage"] = usage.as_dict()

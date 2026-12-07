@@ -2,8 +2,9 @@
 and listing checks are built from authenticated identity.
 
 Fail-closed carries over from §A7 unchanged: a vector with no read_access
-key matches nothing; get_retriever refuses a missing filter; the legacy
-chat keeps the static ORG_ONLY_FILTER. Token grammar is STRICT from day
+key matches nothing; get_retriever refuses a missing AccessContext (P5 —
+the context IS the filter's source); the legacy chat passes ORG_ONLY.
+Token grammar is STRICT from day
 one (DECISION #9 verified 2026-11-12: rag-v2 holds zero bare-UUID vectors):
 "org", "group:<group_id>", "user:<user_id>" — nothing else is emitted or
 honored.

@@ -26,7 +26,7 @@ from app.models.document import Document
 from app.services import conversations as svc_conv
 from app.services import documents as docs_service
 from app.services import users
-from app.services.access import DbAccessResolver
+from app.services.access import AccessContext, DbAccessResolver, ORG_ONLY
 from app.services.retrieval import ORG_ONLY_FILTER
 from app.services.ratelimit import SlidingWindowLimiter
 
@@ -90,14 +90,14 @@ def test_filter_builders():
     assert ORG_ONLY_FILTER == {"read_access": {"$in": ["org"]}}
 
 
-def test_authenticated_chat_sends_user_specific_filter(client, db_session, monkeypatch):
+def test_authenticated_chat_sends_the_session_users_context(client, db_session, monkeypatch):
     user = make_user(db_session, "acl-user")
     csrf = login(client, "acl-user")
     conv = client.post("/api/conversations", json={}, headers={"X-CSRF-Token": csrf}).json()
     captured = {}
 
-    def fake_ask(question, retrieval_filter=None):
-        captured["filter"] = retrieval_filter
+    def fake_ask(question, access_context=None):
+        captured["context"] = access_context
         return {
             "answer": "ok", "source_used": "direct", "trace": [],
             "citations": [], "current_query": question, "token_usage": {},
@@ -110,35 +110,44 @@ def test_authenticated_chat_sends_user_specific_filter(client, db_session, monke
         headers={"X-CSRF-Token": csrf},
     )
     assert r.status_code == 200
-    # G1.2: the filter is resolver-built with prefixed tokens
-    assert captured["filter"] == DbAccessResolver(db_session).filter_for(user)
-    assert captured["filter"]["read_access"]["$in"] == ["org", f"user:{user.id}"]
+    # P5 (§2.3): TX1 builds the CONTEXT; the audiences it resolves to are
+    # the resolver's business (rendered at search time — pinned by the
+    # adapter pins in test_access_resolver/test_retrieval_seam).
+    assert captured["context"] == AccessContext(user=user.id)
 
 
-def test_legacy_chat_sends_org_only_filter(client, db_session, monkeypatch):
-    """D8: a static key proves no identity — legacy retrieval never sees
-    private chunks (the filter can't match them)."""
+def test_legacy_chat_sends_org_only(client, db_session, monkeypatch):
+    """D8: a static value proves no identity — legacy retrieval never sees
+    private chunks (the ORG_ONLY context resolves to org-only audiences)."""
     make_user(db_session, "legacy-acl")
     captured = {}
 
-    def fake_ask(question, retrieval_filter=None):
-        captured["filter"] = retrieval_filter
+    def fake_ask(question, access_context=None):
+        captured["context"] = access_context
         return {"answer": "ok", "source_used": "direct", "trace": [], "citations": [], "current_query": question}
 
     monkeypatch.setattr(legacy_routes, "ask", fake_ask)
     r = client.post("/api/chat", json={"question": "any question at all"})
     assert r.status_code == 200
-    assert captured["filter"] == ORG_ONLY_FILTER
+    assert captured["context"] is ORG_ONLY
 
 
-def test_get_retriever_is_filter_required(monkeypatch):
-    """§A7: no code path retrieves unfiltered — None must fail loudly."""
+def test_get_retriever_is_context_required(monkeypatch):
+    """§A7 via the P5 seam: get_retriever takes an AccessContext — None,
+    an empty value, or the OLD dict shape are refused loudly (a dict at
+    the context seam is a caller that bypassed the contract). DECLARED
+    contract change (P5.1): the previous pin asserted the dict-shaped
+    seam — the very contract P5 replaces; strength preserved (the refusal
+    widens to cover the old shape, the passthrough pin moves to the
+    legacy pinecone_retriever path it always described)."""
     from app.rag import vectorstore as vs
 
-    with pytest.raises(ValueError, match="ACL filter"):
+    with pytest.raises(ValueError, match="AccessContext"):
         vs.get_retriever(None)
-    with pytest.raises(ValueError, match="ACL filter"):
+    with pytest.raises(ValueError, match="AccessContext"):
         vs.get_retriever({})
+    with pytest.raises(ValueError, match="AccessContext"):
+        vs.get_retriever({"read_access": {"$in": ["org"]}})
 
     captured = {}
 
@@ -148,7 +157,7 @@ def test_get_retriever_is_filter_required(monkeypatch):
             return "retriever"
 
     monkeypatch.setattr(vs, "get_vectorstore", lambda: _FakeStore())
-    retriever = vs.get_retriever({"read_access": {"$in": ["org"]}})
+    retriever = vs.pinecone_retriever({"read_access": {"$in": ["org"]}})
     assert retriever == "retriever"
     assert captured["kwargs"]["filter"] == {"read_access": {"$in": ["org"]}}
 
@@ -189,6 +198,10 @@ def test_chunk_ids_are_doc_scoped():
 
 
 def test_add_documents_attaches_acl_metadata_and_replaces_by_doc_id():
+    """P5 (declared): the chunk-id/metadata pins follow their subject into
+    the LEGACY Pinecone body (_pinecone_add_documents) — the module-level
+    add_documents is the dispatcher now (the seam pins live in
+    tests/test_retrieval_seam.py)."""
     from app.rag import vectorstore as vs
 
     store = _FakeStore()
@@ -199,13 +212,13 @@ def test_add_documents_attaches_acl_metadata_and_replaces_by_doc_id():
                 self.page_content = content
                 self.metadata = {"start_index": "0", "source": "whatever"}
 
-        vs.add_documents(
+        vs._pinecone_add_documents(
             [C("chunk one"), C("chunk two")],
             doc_id="11111111-1111-4111-8111-111111111111",
             scope="private", owner_id="22222222-2222-4222-8222-222222222222",
             source_name="roadmap.md",
         )
-        vs.add_documents(
+        vs._pinecone_add_documents(
             [C("org chunk")],
             doc_id="33333333-3333-4333-8333-333333333333",
             scope="org", owner_id=None, source_name="policy.pdf",
@@ -263,7 +276,7 @@ def test_first_ingest_into_empty_namespace_survives_pinecone_404(monkeypatch):
                 self.page_content = content
                 self.metadata = {"start_index": "0"}
 
-        ids = vs.add_documents(
+        ids = vs._pinecone_add_documents(
             [C("first chunk ever")],
             doc_id="44444444-4444-4444-8444-444444444444",
             scope="org", owner_id=None, source_name="first.txt",

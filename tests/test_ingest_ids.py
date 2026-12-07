@@ -40,7 +40,9 @@ def _with_fake_store(monkeypatch):
 
 
 def _add(chunks, doc_id=DOC_A):
-    return vs.add_documents(
+    # P5 (declared): these pins follow their subject into the LEGACY
+    # Pinecone body — the module-level add_documents is the dispatcher now.
+    return vs._pinecone_add_documents(
         chunks, doc_id=doc_id, scope="org", owner_id=None, source_name="handbook.md"
     )
 

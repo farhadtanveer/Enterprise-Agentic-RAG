@@ -124,7 +124,7 @@ def test_legacy_chat_exception_text_must_not_reach_logs(legacy_client, caplog, m
     appear in captured logs' — the legacy path must follow the same rule."""
     from app.api import routes as legacy_routes
 
-    def boom(question, retrieval_filter=None):
+    def boom(question, access_context=None):
         raise RuntimeError(f"upstream provider echoed the question: {question}")
 
     monkeypatch.setattr(legacy_routes, "ask", boom)
@@ -143,7 +143,7 @@ def test_legacy_chat_500_body_hides_question(legacy_client, caplog, monkeypatch)
     error', never the exception text."""
     from app.api import routes as legacy_routes
 
-    def boom(question, retrieval_filter=None):
+    def boom(question, access_context=None):
         raise RuntimeError(f"exploded on {question}")
 
     monkeypatch.setattr(legacy_routes, "ask", boom)
