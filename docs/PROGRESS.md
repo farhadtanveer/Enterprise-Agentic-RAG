@@ -662,6 +662,23 @@ model_number, ≥2 table, ≥3 on the two sample-KB docs, org+group
 contexts) + a manifest-validation test (RED first: files absent).
 Then P6.3, P6.4.
 
+## 2026-12-07 — pgvector P6.2 DONE (golden corpus + question set committed)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P6.2: scripts/eval/pgvector_golden/ — 12 synthetic documents (PKM-4711/-4811 datasheets with deliberate near-collisions, EN spare-parts with a table, DE Wartungsanleitung, EN maintenance-plan TABLE, EN error codes vs DE Fehlercodes, DE VPN-Token guide vs the sample handbook's VPN, onboarding checklist, DE Versand, 2 GROUP-scope team docs) + manifest.json (golden-team group, golden-member, the 2 sample-KB docs referenced BY PATH into uploads/ — read-only) + questions.json (23 questions: 10 de, 5 model_number, 2 table, 5 sample-doc, 2 group-context). Manifest-validation gates pin the shape: ≥10 small docs (≤6000 chars), ≥20 questions with the dimension minimums, every expected doc resolves, group-context questions expect group docs and org questions expect NON-group docs (RLS-visibility consistency), sample paths stay under uploads/ and exist. | (this commit) | RED first: 4/4 gates failed (files absent). GREEN: 4/4. |
+
+## EXACT NEXT STEP
+
+**P6.3** — the seeder + gate runner (offline tests RED first):
+scripts/eval/pgvector_golden/seed.py (privileged-engine row writer:
+documents/groups/memberships from manifest+corpus, storage_path →
+committed files/uploads paths) and scripts/eval/run_golden_gate.py
+(loads questions.json, ORG_ONLY / group-member AccessContexts,
+PgVectorStore.search top_k=4, expected-doc-in-top-k pass rule, markdown
+table + verdict; a deliberately seeded MISS must produce FAIL — the
+gate's own red-run). Full suite both modes, commit+push+CI. Then P6.4.
+
 ## EXACT NEXT STEP
 
 **Operator: replace the expired OPENAI_API_KEY in .env, then re-run

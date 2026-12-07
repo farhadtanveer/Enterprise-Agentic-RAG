@@ -1,0 +1,18 @@
+{
+  "group": "golden-team",
+  "member": "golden-member",
+  "group_docs": [
+    "golden-team-bereitschaft.md",
+    "golden-team-rota.md"
+  ],
+  "sample_docs": [
+    {
+      "display_name": "company_it_handbook.md",
+      "storage_path": "uploads/01a1cecd-6389-7aad-a0c2-60bae13f1358/01a1cecd-6389-7aad-a0c2-60bae13f1358.md"
+    },
+    {
+      "display_name": "service_desk_runbook.md",
+      "storage_path": "uploads/01a1cecd-7f02-769f-bc46-731e3bdf1f80/01a1cecd-7f02-769f-bc46-731e3bdf1f80.md"
+    }
+  ]
+}
