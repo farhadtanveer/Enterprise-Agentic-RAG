@@ -623,6 +623,28 @@ remove-member revocation proven live, rag-v2 and legacy namespaces
 untouched. **P5 (P5.1–P5.6) COMPLETE.** Evidence: §P5.6 + §"P5 hotfix"
 in docs/evidence/pgvector-p5-evidence.md.
 
+## 2026-12-07 — pgvector P6 started (Farhad's decisions recorded; next: P6.1)
+
+DECISIONS (docs/tasks/pgvector-p6.md header, amended this commit): (1)
+synthetic/sample golden corpus ONLY — the 2 sample-KB docs + ~10–12
+committed synthetic documents, gated in an ISOLATED SCRATCH database
+(rag_verify_golden pattern, dropped by the wrapper's trap); dev `rag`
+stays clean (no backfill run, no eval rows); (2) ZERO Pinecone — no
+namespace, no calls; enforced structurally by blanking PINECONE_API_KEY
+in every P6 container; (3) dev-DB dead rows untouched — the backfill's
+skip rules prove the disposition offline.
+
+## EXACT NEXT STEP
+
+**P6.1** — the backfill CLI (tests/test_backfill_chunks.py RED first):
+same-pipeline re-parse (load_file + chunk_documents), owner-engine
+writes (ALEMBIC_DATABASE_URL; RLS fail-closed control as rag_app + owner
+bypass proof on rag_test), idempotent replace-per-document, skip rules
+(failed/missing-file rows — the dev dead-row dispositions), audit
+events, --dry-run. Full suite both modes, commit+push+CI, PROGRESS.
+Then P6.2 (corpus+questions), P6.3 (seeder+gate runner), P6.4 (live
+wrapper run → docs/evidence/pgvector-golden.md → STOP).
+
 ## EXACT NEXT STEP
 
 **Operator: replace the expired OPENAI_API_KEY in .env, then re-run

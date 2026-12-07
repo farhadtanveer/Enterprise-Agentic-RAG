@@ -1,12 +1,37 @@
 Read CLAUDE.md and docs/PROGRESS.md first and obey them. Scope: P6 ONLY
 (docs/pgvector-design.md §8.1, §8.2 step 6, §11 items 1/5, DECISION #10) —
 the backfill job + the golden-question gate. NO schema changes (migration
-0008 is head), NO Pinecone namespace changes beyond the one eval namespace
-named below, NO graph/LLM work (P6 spends ZERO LLM calls — every budgeted
-call is an EMBEDDING, disclosed per step). Pinecone stays the DEFAULT
-backend; the cutover flip is P7 on Farhad's go. Never run docker compose
-down -v or touch volumes; uploads/ is operator data — never deleted,
-never inspected beyond file presence.
+0008 is head), NO graph/LLM work (P6 spends ZERO LLM calls — every
+budgeted call is an EMBEDDING, disclosed per step). Pinecone stays the
+DEFAULT backend for the PRODUCT; the cutover flip is P7 on Farhad's go.
+Never run docker compose down -v or touch volumes; uploads/ is operator
+data — never deleted, never inspected beyond file presence.
+
+DECISIONS (Farhad, 2026-12-07 — these override the draft's §P6.2/P6.3
+environment choices where they differ):
+
+1. **Synthetic golden corpus only, in an ISOLATED SCRATCH DATABASE.**
+   The gate corpus = the two existing sample-KB documents
+   (company_it_handbook.md, service_desk_runbook.md — their uploads/ files
+   are referenced read-only by the seeded rows) PLUS ~10–12 committed
+   synthetic documents (product specs with model numbers + near-collisions,
+   German/English technical notes, a markdown table, cross-doc overlapping
+   vocabulary, mixed org/GROUP scopes). The gate runs against **pgvector
+   ALONE** in a scratch database (rag_verify_golden pattern — created,
+   bootstrapped, seeded, gated, DROPPED by the wrapper's trap). **The dev
+   `rag` database stays clean: no backfill run, no corpus rows, no eval
+   data.**
+2. **ZERO Pinecone.** P6 makes NO Pinecone call of any kind and creates NO
+   namespace. Enforced structurally: every P6 container runs with
+   PINECONE_API_KEY blanked, so an accidental Pinecone touch raises
+   loudly instead of silently succeeding. (Consequence: the golden corpus
+   does NOT go through the ingest CLI — the CLI dispatches to Pinecone.
+   The corpus enters the scratch DB via the seeder + the backfill CLI,
+   which never consult Pinecone.)
+3. **Dev-DB dead rows stay untouched:** `notes.txt` (failed) and
+   `bad%00name.txt` (orphan) are not modified or deleted; their
+   disposition is proven by the backfill's skip rules offline (P6.1
+   tests: non-indexed and missing-file rows are skipped without error).
 
 DECISIONS in force (docs/tasks/pgvector-p1.md + §12.4): #1 derived access,
 #2 ENABLE RLS without FORCE — the owner bypass is the SANCTIONED backfill
@@ -98,16 +123,18 @@ P6.2 — the golden corpus + the fixed question set (committed files):
   questions, ≥3 model-number questions, ≥2 table questions; the two real
   sample-KB docs appear as expected documents for ≥3 questions so the
   gate also covers the pre-existing corpus.
-- Ingestion: the operator CLI ingests the corpus directory
-  (`ingest-org scripts/eval/pgvector_golden/corpus` — rows + stored files
-  in the dev DB) in a container with
-  `PINECONE_NAMESPACE=pgvector-golden` — a per-purpose EVAL namespace, so
-  **rag-v2 stays pristine (5 vectors, exact-id guard before/after)** and
-  the eval vectors have a namespace-scoped disposition at P10 (DECISION
-  #5's mechanism — never delete_index). Pinecone writes disclosed (~the
-  corpus chunk count).
-- Backfill re-run (idempotent per P6.1-3): now covers the golden docs →
-  `document_chunks` gains their rows (~25–35 embeddings, DISCLOSED).
+- Ingestion (amended per DECISION 2 — zero Pinecone): the corpus does NOT
+  go through the ingest CLI (it dispatches to Pinecone). A committed
+  seeder writes the `documents`/`groups`/`group_memberships` rows into
+  the SCRATCH database via the privileged engine, with `storage_path`
+  pointing at the committed corpus files (org docs) — plus the two
+  sample-KB rows whose storage_path points at their existing
+  `uploads/01a1cecd-*/…` files (read-only use of operator files; nothing
+  in uploads/ is created, modified, or deleted). Group-scope docs get a
+  seeded `golden-team` group + `golden-member` user for the group-context
+  questions.
+- Backfill (idempotent per P6.1-3): converts ALL seeded docs →
+  `document_chunks` (~25–40 embeddings, DISCLOSED).
 
 P6.3 — the gate runner + `docs/evidence/pgvector-golden.md`:
 
@@ -154,14 +181,15 @@ explicit so nothing is silently dropped):
   gain either an explicit admin-actor flag or the owner path as part of
   the §A9.1 rewrite); admin delete-ANY of group docs and purge-private
   (vectors-first degenerates, the documents-row CASCADE completes);
-  legacy /api/ingest + /api/chat removal at the B9 commit; the
-  `pgvector-golden` eval namespace disposition (namespace-scoped, P10
-  with the Pinecone removal).
+  legacy /api/ingest + /api/chat removal at the B9 commit. (No eval
+  namespace exists — DECISION 2 keeps P6 Pinecone-free, so there is no
+  namespace disposition either.)
 - **NOT in P6:** the §4 synthetic 100k recall/latency benchmark
   (§11.4 item 3 — a separate manual evidence step feeding the HNSW
   decision rule; run it only if Farhad wants the measurement before P9),
   hybrid search (P9), any Pinecone→pgvector parity run (optional, not a
-  gate).
+  gate), ANY Pinecone interaction at all (DECISION 2 — keyless
+  containers make it structurally impossible).
 
 Privacy/environment invariants: zero LLM calls in all of P6; every
 embedding batch disclosed; audit events carry ids/counts only; rag-v2
