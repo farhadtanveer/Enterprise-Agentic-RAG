@@ -88,6 +88,9 @@ echo "=============================================================="
 # --- bring up the disposable environment -------------------------------------
 docker exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
 docker exec $DB createdb -U rag $DBV >/dev/null
+# pgvector (P1): startup migration 0006 needs the extension in EVERY
+# database migrations touch — the disposable scratch DB included.
+docker exec $DB psql -U rag -d $DBV -c 'CREATE EXTENSION IF NOT EXISTS vector;' >/dev/null
 REPO_WIN=$(cygpath -w "$PWD")
 docker run -d --name $APP --network $NET -p 127.0.0.1:$PORT:8080 \
   -v "${REPO_WIN}:/app" \

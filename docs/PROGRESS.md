@@ -602,10 +602,16 @@ P5.5, then P5.6.
 |---|---|---|
 | P5.5: resolver filter_for DELETED (Protocol + DbAccessResolver — dead after P5.1/P5.2; ORG_ONLY_FILTER stays adapter-internal until P10) + the new seam gate (not hasattr(DbAccessResolver, "filter_for") AND hasattr(PineconeVectorStoreAdapter, "filter_for") — RED while the method existed) + the pin re-targets (access_resolver audiences pins, admin-no-implicit via audiences_for, ACL admin pin asserting audience list AND the adapter's exact $in rendering, fail-closed loop on token lists, b4 resolver pins) — all same-set, same-strength, declared | (this commit) | Full suite **497 passed / 3 skipped** compose AND CI-mode (496 + 1 gate); no-root-files.sh PASS. |
 
+## 2026-12-07 — pgvector P5.6 PARTIAL (Pinecone healthy; OpenAI key EXPIRED — operator action)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.6 preflight: Pinecone READS RECOVERED (rag-v2=5, legacy=27, multi-user-test=0, total 32 — pristine). b2.sh run 1: 15/58 — script gap (scratch DB lacked CREATE EXTENSION vector → migration 0006 failed at startup; predated pgvector); FIXED in b2.sh + g1.sh (script-side, bash -n clean). b2.sh runs 2+3: **72 PASS / 1 FAIL** — the FAIL is the legacy-chat REAL LLM call: OpenAI 401 `expired_secret_key` (verified via the free /v1/models probe with the same .env key; the key worked 2026-11-16). rag-v2 exact-id guard PASSED both runs. g1.sh NOT RUN (4 real conversations — same blocker). | (this commit) | docs/evidence/pgvector-p5-evidence.md §P5.6 (preflight counts, the script fix, the OpenAI response, the clean F4-style failure). OPERATOR: replace OPENAI_API_KEY in .env, then re-run `bash scripts/verify/b2.sh` + `bash scripts/verify/g1.sh`. Dev note recorded: the operator already executed the P4 upgrade note (rag at 0008, chunks owned by rag_owner, app healthy on the two-role split, /api/health 200). Offline suite fully green (497/3 both modes) — the stop rule's satisfied fallback. |
+
 ## EXACT NEXT STEP
 
-**P5.6** — Pinecone credentials/quota preflight FIRST (read-only probe);
-if capped → STOP after P5.5 and report. Else live b2.sh AND g1.sh
-(namespace-pinned, rag-v2 exact-id guards, LLM spend disclosed), evidence
-§P5.6 + §CI, final PROGRESS entry, push, CI. Then STOP — P5 complete,
-Farhad reviews the seam before P6.
+**Operator: replace the expired OPENAI_API_KEY in .env, then re-run
+`bash scripts/verify/b2.sh` and `bash scripts/verify/g1.sh`** (expect
+PASS/0 FAIL both; LLM spend disclosed). With those green, P5 is COMPLETE
+— STOP and report; Farhad reviews the seam before P6 (backfill + the
+golden-question gate). No further session work until then.

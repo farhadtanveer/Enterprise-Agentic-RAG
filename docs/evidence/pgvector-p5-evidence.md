@@ -170,9 +170,60 @@ GREEN: full suite **496 passed / 3 skipped** compose AND CI-mode (494 +
 GREEN: full suite **497 passed / 3 skipped** compose AND CI-mode (496 +
 1 gate); no-root-files.sh PASS.
 
-## P5.6 — live verification (quota preflight first)
+## P5.6 — live verification: Pinecone healthy, OpenAI key EXPIRED → PARTIAL per the stop rule
 
-(to be filled by the P5.6 commit)
+**Preflight (PASSED — Pinecone reads work; the A5.4 cap has recovered):**
+read-only `describe_index_stats` from the app image: rag-v2 = 5,
+enterprise-agentic-rag (legacy) = 27, multi-user-test = 0, total 32 —
+exactly the pristine expected state, zero foreign vectors.
+
+**b2.sh run 1: 15 PASS / 58 FAIL — script gap, not app code.** The
+scratch-DB bootstrap predated pgvector: `createdb` without `CREATE
+EXTENSION vector` → startup migration 0006 failed → the throwaway app
+never became healthy (HTTP 000s). FIX (script-side, the A5.4/H9
+hardening precedent, `bash -n` clean): both b2.sh and g1.sh now run
+`CREATE EXTENSION IF NOT EXISTS vector` in the scratch DB right after
+`createdb`.
+
+**b2.sh runs 2+3: 72 PASS / 1 FAIL.** The rag-v2 exact-id guard PASSED
+(the 5 ids byte-identical before/after — zero Pinecone writes leaked).
+The ONE FAIL: `legacy chat answers end-to-end (1 real LLM call)
+expected=200 actual=500`. Root cause (verified, NOT a seam regression):
+the throwaway's OpenAI call got **HTTP 401**; the FREE /v1/models probe
+with the SAME .env key (unquoted, 164 chars — verified identical inside
+the container) returns:
+
+> HTTP 401 {"error": {"message": "Your API key has expired. Create a new
+> API key to continue.", "code": "expired_secret_key"}}
+
+The key worked on 2026-11-16 (b2.sh 73/0/0); OpenAI has since expired
+it. **Operator action: replace OPENAI_API_KEY in .env** (never touched
+by the session). Privacy note: the route failed CLEANLY — the log shows
+only `chat request failed: OpenAIAuthenticationError` (class only, the
+F4 pin holding) and the API body was a generic `{"detail":"Internal
+error"}`.
+
+The 72 passing checks still exercise the seam switch live where no LLM
+is needed: authenticated chat TX1/409/rate-limit/audit machinery runs
+the new context path on every request; legacy chat + ingest reach the
+new dispatcher.
+
+**g1.sh: NOT RUN** — its four mandated conversations cite retrieved
+chunks through REAL LLM calls; running it against an expired key
+produces only environmental FAILs. Blocked by the same operator action.
+
+**Dev environment note (observed, operator action CONFIRMED done):** the
+dev `rag` DB is at migration **0008** with `document_chunks` owned by
+`rag_owner`, and the app service is healthy on the two-role split
+(/api/health 200, started 2026-12-07 09:51Z) — the P4 upgrade note in
+docs/db-image-swap.md was executed by the operator.
+
+**To finish P5.6 (operator):** update OPENAI_API_KEY in .env, then
+`bash scripts/verify/b2.sh` and `bash scripts/verify/g1.sh` (both
+expect PASS with 0 FAIL; b2 spends 1-2 real LLM calls, g1 its four
+mandated conversations — disclosed per precedent). Offline CI is fully
+green (497 passed / 3 skipped both modes) — the stop rule's satisfied
+fallback.
 
 ## §CI
 
