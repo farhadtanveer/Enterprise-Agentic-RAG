@@ -616,10 +616,12 @@ P5.5, then P5.6.
 
 ## EXACT NEXT STEP (updated)
 
-**Operator: re-run `bash scripts/verify/g1.sh`** — expected PASS / 0 FAIL
-(the four conversations cite; remove-member loses the alpha citation on
-A's next question). With that green, P5 is COMPLETE (P5.6 closed) — STOP
-and report; Farhad reviews the seam before P6 (backfill + golden gate).
+P5.6 CLOSED 2026-12-07: the operator replaced the OpenAI key and re-ran
+both scripts after the hotfix — **b2.sh 73/0/0 (12:28:57Z), g1.sh
+31/0/0 (13:08:51Z)** — A cited org+alpha, B org+beta, admin org-only,
+remove-member revocation proven live, rag-v2 and legacy namespaces
+untouched. **P5 (P5.1–P5.6) COMPLETE.** Evidence: §P5.6 + §"P5 hotfix"
+in docs/evidence/pgvector-p5-evidence.md.
 
 ## EXACT NEXT STEP
 

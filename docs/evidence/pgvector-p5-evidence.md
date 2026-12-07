@@ -170,7 +170,23 @@ GREEN: full suite **496 passed / 3 skipped** compose AND CI-mode (494 +
 GREEN: full suite **497 passed / 3 skipped** compose AND CI-mode (496 +
 1 gate); no-root-files.sh PASS.
 
-## P5.6 — live verification: Pinecone healthy, OpenAI key EXPIRED → PARTIAL per the stop rule
+## P5.6 — live verification: COMPLETE after the hotfix (both scripts 100% green)
+
+**Final results (operator runs, 2026-12-07, after the OpenAI key
+replacement + the §"P5 hotfix" session-factory fix):**
+
+| Script | Result | What it proves through the switched seam |
+|---|---|---|
+| `scripts/verify/b2.sh` (12:28:57Z) | **PASS=73 FAIL=0 SKIP=0** | legacy chat (ORG_ONLY, real LLM 200), authn/authz matrix, rate limits, audit hygiene, rag-v2 exact-id guard |
+| `scripts/verify/g1.sh` (13:08:51Z) | **PASS=31 FAIL=0 SKIP=0** | the four AUTHENTICATED conversations: A cited org+alpha, B org+beta, admin org-only (no implicit access), and after remove-member A's SAME-cookie next question lost the alpha citation; alpha vectors carry exactly `['group:<alpha>']`; rag-v2 and the legacy namespace untouched |
+
+P5.6 was reached in two hops, both recorded here: the OpenAI key had
+expired (operator replaced it), and the first g1.sh run (26/5) exposed
+the default-session-factory bug — fixed under §"P5 hotfix" above, after
+which both scripts went fully green. Pinecone hygiene: rag-v2 = 5 exact
+ids before/after, legacy namespace 27 = 27, multi-user-test left empty by
+each script's per-run namespace + trap. **P5 (P5.1–P5.6) is COMPLETE.**
+The §12.3 checkpoint now passes to Farhad's seam review before P6.
 
 **Preflight (PASSED — Pinecone reads work; the A5.4 cap has recovered):**
 read-only `describe_index_stats` from the app image: rag-v2 = 5,
@@ -280,9 +296,9 @@ returned **`source_used: private_kb`, `citations: ['note.txt']`** — the
 exact scenario g1.sh exercises. Spend: 1 ingest (~4 embeddings) + 1 real
 LLM call, disclosed; container + scratch DB removed after.
 
-**Operator:** re-run `bash scripts/verify/g1.sh` — expected PASS/0 FAIL
-(the four conversations should now cite; remove-member still loses the
-alpha citation on the next question).
+**Operator re-run (final):** `b2.sh` 73/0/0 (12:28:57Z) and `g1.sh`
+31/0/0 (13:08:51Z) — both scripts 100% green after this hotfix; see
+§P5.6 above.
 
 ## §CI
 
@@ -291,6 +307,8 @@ alpha citation on the next question).
 - P5.4 (`e2fb3a7`): run 47807915232 — success.
 - P5.5 (`0676309`): run 47810582937 — success.
 - P5.6 record (`bdfb7c5`): run 47815878416 — success.
+- P5 hotfix (`456d9a4`): run 47825106098 — success.
+- P5 closure docs (this commit): expected green (docs-only).
 
 Every pushed step kept CI green (test job on the pgvector service with
 both bootstrap SQL files, running the suite as rag_app under real RLS).
