@@ -415,23 +415,34 @@ CREATE POLICY p_chunks_read ON document_chunks FOR SELECT TO rag_app
 ```
 
 **Write policies — explicit (PART 0 0.3).** Chunks follow their document's
-manage rules (the `_can_manage` matrix, app/api/documents.py:91-98: private
-→ owner, group → editor of THAT group, org → admin; C3 admin delete-any):
+manage rules (private → the ACTIVE owner, group → an editor of an ACTIVE
+group, org → an active admin; **NO admin branch for private or group
+scopes** — AMENDED 2026-12-07 per Farhad's review of 0007, P4b/migration
+0008: the draft's any-scope admin branch let active admins manage — and,
+via an `OR` that had crept into the read policy, READ — private and
+foreign-group chunks, violating C4 and the no-implicit-group rule; the
+read policy is `app_can_read_chunk` ONLY, and manage is a subset of read
+after the rewrite; every branch requires an active user):
 
 ```sql
 CREATE FUNCTION app_can_manage_chunk(p_document_id uuid, p_uid uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER PARALLEL SAFE AS $$
-  SELECT EXISTS (
-    SELECT 1 FROM documents d
+  SELECT p_uid IS NOT NULL AND EXISTS (
+    SELECT 1
+    FROM documents d
+    JOIN users u ON u.id = p_uid
     WHERE d.id = p_document_id
-      AND ( (d.scope = 'private' AND d.owner_id = p_uid)
-         OR (d.scope = 'group' AND p_uid IS NOT NULL AND EXISTS (
-              SELECT 1 FROM group_memberships m
+      AND u.is_active
+      AND (
+        (d.scope = 'private' AND d.owner_id = p_uid)
+        OR (d.scope = 'group' AND EXISTS (
+              SELECT 1
+              FROM group_memberships m
+              JOIN groups g ON g.id = m.group_id
               WHERE m.group_id = d.group_id AND m.user_id = p_uid
-                AND m.role = 'editor'))          -- C1: editor-ness per group
-         OR (p_uid IS NOT NULL AND EXISTS (
-              SELECT 1 FROM users u
-              WHERE u.id = p_uid AND u.role = 'admin' AND u.is_active)) ));
+                AND m.role = 'editor' AND g.is_active))
+        OR (d.scope = 'org' AND u.role = 'admin')
+      ));
 $$;
 
 CREATE POLICY p_chunks_insert ON document_chunks FOR INSERT TO rag_app
@@ -446,6 +457,16 @@ CREATE POLICY p_chunks_delete ON document_chunks FOR DELETE TO rag_app
   USING      (app_can_manage_chunk(document_id,
                  NULLIF(current_setting('app.user_id', true), '')::uuid));
 ```
+
+Admin delete-any (C3) works THROUGH the documents row (no RLS on
+`documents` at P4 — the app layer's `can_manage` governs it): the FK
+CASCADE runs as the table owner and removes the chunks while the admin
+still cannot SELECT them. Migration 0008 also put ACTIVE-user checks into
+`app_can_read_chunk`'s user-dependent branches (a disabled account reads
+nothing user-dependent; the org branch stays user-independent) and the
+`(SELECT current_setting ...)` wrapper was MEASURED (P4b (e)) and rejected:
+median gain ~1% on a 10k-row policy-isolating probe, far below the
+pre-committed 10% adoption bar (scripts/sql/p4b-current-setting-bench.sql).
 
 Tests (§11): ingest, replace and delete WORK as the app role with the right
 context; cross-audience writes FAIL (user B cannot insert/delete user A's

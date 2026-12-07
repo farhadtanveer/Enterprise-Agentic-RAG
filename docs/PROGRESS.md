@@ -532,12 +532,20 @@ CI confirmed on the P4 commit (00d80d4): run 47785957583 — **test success,
 sast success, audit success** (evidence §CI updated; the CI job exercised
 the fresh-cluster path with BOTH bootstrap SQL files before the suite).
 
+## 2026-12-07 — pgvector P4b complete (the 0007 admin-overreach hole fixed by 0008; docs/tasks/pgvector-p4b.md)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P4b tests FIRST: the 9 mandated hole-proving tests + the org-manage guard (10 new/rewritten in tests/security/test_document_chunks_rls.py; world grows eve=disabled owner, gina=disabled member, ga2=archived group + frank=its editor); contract-suite `_seed` seeds the archived group's chunk through the PRIVILEGED engine on the pgvector leg (no app actor may write it after the fix) | (this commit) | RED executed at 0007: **9 failed / 52 passed / 3 skipped — exactly the nine mandated tests**, carol (active admin) saw `alice secret`/`bob secret`/`eve secret` + all group chunks (trace in evidence). |
+| Migration 0008 (NEW; 0007 never edited): app_can_manage_chunk rewritten (every branch ACTIVE; private=owner, group=ACTIVE-group editor — also closing the missed g.is_active write hole, org=active admin; NO admin branch for private/group) + ACTIVE-user checks in app_can_read_chunk's user branches (the (a)7 read half — interpretation DECLARED) + p_chunks_read = app_can_read_chunk ONLY; downgrade restores the EXACT 0007 bodies | (same commit) | GREEN: 61/3 on the two suites, then **484 passed / 3 skipped compose AND CI-mode** (474 + 10). Declared contract change (d): the C3 chunk-level pin rewritten to the documents-row CASCADE (strength-preserving — admin chunk-row powers gone, delete-any capability preserved through the sanctioned path). |
+| P4b (e): the (SELECT current_setting …) wrapper benchmarked and REJECTED | (same commit) | scripts/sql/p4b-current-setting-bench.sql (rule fixed pre-run, self-cleaning, policy DDL inside a ROLLBACKed transaction): 10k synthetic chunks, rag_app under a group-member identity — Q1 count median 2.468 ms bare vs 2.442 ms wrapped (~1.1% ≪ the 10% bar); Q2 kNN ~1030 ms both (noise). KEEP BARE; post-run probes: policy = bare form, 0 bench rows. |
+| Evidence + design refresh | (same commit) | docs/evidence/pgvector-p4b-evidence.md (RED table + trace, GREEN table, benchmark numbers, declarations, disclosures); docs/pgvector-design.md §5.2 SQL blocks amended to the 0008 shapes per the review; runbook note now says migrations 0007+0008. no-root-files.sh PASS. Zero Pinecone/LLM calls. |
+
 ## EXACT NEXT STEP
 
-**pgvector P4 COMPLETE — STOP and report to Farhad.** The §12.3 checkpoint
-is HIS RLS review before P5 (seam switch: AccessContext into graph state,
-A14.8 suite green with the declared pin changes). Mutation targets
-M-V5/M-V6/M-V7 remain for a later consolidated mutation pass (the P2/P3/P4
-checkpoints gate on suites, not mutations — recorded here so it is not
-silently dropped). Watch CI on the P4 commit; update evidence §CI on
-confirmation.
+**P4b COMPLETE — STOP and report to Farhad.** His RLS review reopened and
+closed the admin-overreach hole; the §12.3 checkpoint remains HIS: P5
+(seam switch — AccessContext into graph state, A14.8 suite green with the
+declared pin changes) starts only on his go. Mutation targets
+M-V5/M-V6/M-V7 still queued for a consolidated pass. Watch CI on the P4b
+commit; update evidence §CI on confirmation.

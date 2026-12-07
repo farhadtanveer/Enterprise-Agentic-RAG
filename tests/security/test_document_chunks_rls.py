@@ -24,6 +24,14 @@ only that role may TRUNCATE). What the suite proves:
 RED before migration 0007: RLS is disabled, so the no-context and
 cross-audience READ tests see everything (fail), and the denial tests pass
 for the wrong reason (grants, not policies) — recorded in the evidence.
+
+P4b (docs/tasks/pgvector-p4b.md): 0007 let any ACTIVE admin manage — and
+via the OR in p_chunks_read, READ — chunks of ANY scope. The P4b section
+pins the fixed matrix: no admin SELECT/INSERT/UPDATE/DELETE on private or
+foreign-group or archived chunks; admin delete-any = the documents-row
+CASCADE; archived-group editors and disabled users (owner + membership
+branches) are inert. These tests were RED against 0007 (the record is in
+docs/evidence/pgvector-p4b-evidence.md).
 """
 import pytest
 from sqlalchemy import create_engine, text
@@ -50,9 +58,11 @@ def app_engine(pg_engine):
 
 @pytest.fixture()
 def rls_world(admin_conn):
-    """org + alice-private + bob-private + GA-group + GB-group documents,
-    one chunk each; alice is a MEMBER of GA only, bob of GB only; carol is
-    an active admin, dave an admin whose account was DISABLED. All writes
+    """org + alice-private + bob-private + GA-group + GB-group + GA2-ARCHIVED
+    documents, one chunk each; alice is a MEMBER of GA only, bob of GB only;
+    frank EDITS the archived GA2 (P4b case 6); carol is an ACTIVE admin,
+    dave an admin whose account was DISABLED, eve a DISABLED user owning a
+    private document (P4b case 7), gina a DISABLED member of GA. All writes
     bypass RLS (privileged bootstrap of the world)."""
     ids = {}
     def one(sql, params=None):
@@ -74,16 +84,30 @@ def rls_world(admin_conn):
     ids["dave"] = one(
         "INSERT INTO users (username, password_hash, role, is_active, must_change_password)"
         " VALUES (:u, 'x', 'admin', false, false) RETURNING id", {"u": f"rls-dave-{uuid_hex()}"})
+    ids["eve"] = one(
+        "INSERT INTO users (username, password_hash, role, is_active, must_change_password)"
+        " VALUES (:u, 'x', 'user', false, false) RETURNING id", {"u": f"rls-eve-{uuid_hex()}"})
+    ids["gina"] = one(
+        "INSERT INTO users (username, password_hash, role, is_active, must_change_password)"
+        " VALUES (:u, 'x', 'user', false, false) RETURNING id", {"u": f"rls-gina-{uuid_hex()}"})
+    ids["frank"] = one(
+        "INSERT INTO users (username, password_hash, role, is_active, must_change_password)"
+        " VALUES (:u, 'x', 'user', true, false) RETURNING id", {"u": f"rls-frank-{uuid_hex()}"})
     ids["ga"] = one("INSERT INTO groups (name, kind, is_active)"
                     " VALUES (:n, 'department', true) RETURNING id", {"n": f"ga-{uuid_hex()}"})
     ids["gb"] = one("INSERT INTO groups (name, kind, is_active)"
                     " VALUES (:n, 'department', true) RETURNING id", {"n": f"gb-{uuid_hex()}"})
+    ids["ga2"] = one("INSERT INTO groups (name, kind, is_active)"
+                     " VALUES (:n, 'department', false) RETURNING id", {"n": f"ga2-{uuid_hex()}"})
     admin_conn.execute(text(
         "INSERT INTO group_memberships (group_id, user_id, role)"
-        " VALUES (:g, :u, 'member'), (:g2, :u2, 'member')"),
-        {"g": ids["ga"], "u": ids["alice"], "g2": ids["gb"], "u2": ids["bob"]})
-    owners = {"alice_priv": ids["alice"], "bob_priv": ids["bob"]}
-    groups = {"ga_doc": ids["ga"], "gb_doc": ids["gb"]}
+        " VALUES (:g, :u, 'member'), (:g2, :u2, 'member'), (:g3, :u3, 'member'),"
+        " (:g4, :u4, 'member'), (:g5, :u5, 'editor')"),
+        {"g": ids["ga"], "u": ids["alice"], "g2": ids["gb"], "u2": ids["bob"],
+         "g3": ids["ga"], "u3": ids["gina"], "g4": ids["ga2"], "u4": ids["alice"],
+         "g5": ids["ga2"], "u5": ids["frank"]})
+    owners = {"alice_priv": ids["alice"], "bob_priv": ids["bob"], "eve_priv": ids["eve"]}
+    groups = {"ga_doc": ids["ga"], "gb_doc": ids["gb"], "ga2_doc": ids["ga2"]}
     for key, sql in {
         "org": "INSERT INTO documents (scope, display_name, storage_path, checksum, size_bytes, status)"
                " VALUES ('org', 'rls-org.md', 'x', :c, 1, 'indexed') RETURNING id",
@@ -91,25 +115,31 @@ def rls_world(admin_conn):
                       " VALUES ('private', :o, 'rls-alice.md', 'x', :c, 1, 'indexed') RETURNING id",
         "bob_priv": "INSERT INTO documents (scope, owner_id, display_name, storage_path, checksum, size_bytes, status)"
                     " VALUES ('private', :o, 'rls-bob.md', 'x', :c, 1, 'indexed') RETURNING id",
+        "eve_priv": "INSERT INTO documents (scope, owner_id, display_name, storage_path, checksum, size_bytes, status)"
+                    " VALUES ('private', :o, 'rls-eve.md', 'x', :c, 1, 'indexed') RETURNING id",
         "ga_doc": "INSERT INTO documents (scope, group_id, display_name, storage_path, checksum, size_bytes, status)"
                   " VALUES ('group', :g, 'rls-ga.md', 'x', :c, 1, 'indexed') RETURNING id",
         "gb_doc": "INSERT INTO documents (scope, group_id, display_name, storage_path, checksum, size_bytes, status)"
                   " VALUES ('group', :g, 'rls-gb.md', 'x', :c, 1, 'indexed') RETURNING id",
+        "ga2_doc": "INSERT INTO documents (scope, group_id, display_name, storage_path, checksum, size_bytes, status)"
+                   " VALUES ('group', :g, 'rls-ga2.md', 'x', :c, 1, 'indexed') RETURNING id",
     }.items():
         ids[key] = one(sql, {"o": owners.get(key), "g": groups.get(key),
                              "c": uuid_hex()})
-    for key, text_body in [("org", "the org chunk"), ("alice_priv", "alice secret"),
-                           ("bob_priv", "bob secret"), ("ga_doc", "GA chunk"),
-                           ("gb_doc", "GB chunk")]:
-        scope = {"org": "org", "alice_priv": "private", "bob_priv": "private",
-                 "ga_doc": "group", "gb_doc": "group"}[key]
+    chunk_scope = {"org": "org", "alice_priv": "private", "bob_priv": "private",
+                   "eve_priv": "private", "ga_doc": "group", "gb_doc": "group",
+                   "ga2_doc": "group"}
+    texts = {"org": "the org chunk", "alice_priv": "alice secret",
+             "bob_priv": "bob secret", "eve_priv": "eve secret",
+             "ga_doc": "GA chunk", "gb_doc": "GB chunk",
+             "ga2_doc": "GA2 archived chunk"}
+    for key, text_body in texts.items():
         admin_conn.execute(text(
             "INSERT INTO document_chunks (document_id, chunk_index, content, embedding, embedding_model)"
             " VALUES (:d, 0, :c, CAST(:v AS vector), 'text-embedding-3-small')"),
             {"d": ids[key], "c": text_body, "v": QVEC})
     admin_conn.commit()
-    ids["texts"] = {"org": "the org chunk", "alice_priv": "alice secret",
-                    "bob_priv": "bob secret", "ga_doc": "GA chunk", "gb_doc": "GB chunk"}
+    ids["texts"] = texts
     return ids
 
 
@@ -267,7 +297,7 @@ def test_owner_role_bypasses_rls_without_force(rls_world):
     owner_engine = create_engine(ALEMBIC_URL)
     with owner_engine.connect() as conn:
         rows = conn.execute(text("SELECT content FROM document_chunks")).scalars().all()
-        assert set(rows) == {"the org chunk", "alice secret", "bob secret", "GA chunk", "GB chunk"}
+        assert set(rows) == set(rls_world["texts"].values())
     owner_engine.dispose()
 
 
@@ -360,7 +390,11 @@ def test_no_context_write_denied(app_engine, rls_world):
         conn.rollback()
 
 
-def test_owner_deletes_own_chunks_admin_deletes_any(app_engine, rls_world):
+def test_owner_deletes_own_chunks(app_engine, rls_world):
+    """The OWNER half of the old C3 pin (P4b): alice deletes ALL of her own
+    chunks in one statement. The admin half was REWRITTEN — the 0007 pin
+    let the admin touch chunk rows directly (the hole Farhad's review
+    caught); admin delete-any is the documents-row CASCADE below."""
     with app_connect(app_engine) as conn:
         as_user(conn, rls_world["alice"])
         before = conn.execute(text(
@@ -372,14 +406,6 @@ def test_owner_deletes_own_chunks_admin_deletes_any(app_engine, rls_world):
             {"d": rls_world["alice_priv"]})
         conn.commit()
         assert result.rowcount == before + 1  # owner deletes ALL of their chunks
-    # C3: an admin deletes ANY document's chunks
-    with app_connect(app_engine) as conn:
-        as_user(conn, rls_world["carol"])
-        result = conn.execute(text(
-            "DELETE FROM document_chunks WHERE document_id = :d"),
-            {"d": rls_world["ga_doc"]})
-        conn.commit()
-        assert result.rowcount == 1  # GA's seeded chunk
 
 
 def test_cross_audience_delete_and_update_affect_nothing(app_engine, rls_world, admin_conn):
@@ -417,3 +443,149 @@ def test_owner_replaces_via_delete_insert_cycle(app_engine, rls_world, admin_con
         "SELECT content FROM document_chunks WHERE document_id = :d"),
         {"d": rls_world["alice_priv"]}).scalars().all()
     assert contents == ["replacement version"]
+
+
+# --- P4b: the admin-overreach hole (docs/tasks/pgvector-p4b.md) --------------
+# 0007 let ANY active admin manage (and, via the OR in p_chunks_read, READ)
+# chunks of ANY scope — private and foreign-group included, violating C4
+# ("admins never see content of private documents") and the no-implicit-
+# group rule. RED against 0007, GREEN against 0008. Migration 0008:
+# app_can_manage_chunk loses the any-scope admin branch (private = the
+# ACTIVE owner, group = an ACTIVE-group editor, org = an active admin);
+# p_chunks_read becomes app_can_read_chunk ONLY (manage ⊆ read).
+
+
+def test_active_admin_cannot_select_private_chunks(app_engine, rls_world):
+    """C4 at the RLS layer: carol (active admin, owns nothing, no groups)
+    sees ONLY org chunks — never alice's or bob's private content."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        assert visible_contents(conn) == {"the org chunk"}
+
+
+def test_active_admin_cannot_select_foreign_group_chunks(app_engine, rls_world):
+    """No implicit group access at the RLS layer: carol is in NO group, so
+    GA's and GB's chunks are invisible to her."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        visible = visible_contents(conn)
+        assert visible == {"the org chunk"}
+        assert "GA chunk" not in visible and "GB chunk" not in visible
+
+
+def test_active_admin_cannot_select_archived_group_chunks(app_engine, rls_world):
+    """The archived GA2's chunk is in NO audience — admins included."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        assert "GA2 archived chunk" not in visible_contents(conn)
+
+
+def test_admin_update_and_delete_returning_touch_nothing(app_engine, rls_world,
+                                                         admin_conn):
+    """UPDATE ... RETURNING / DELETE ... RETURNING as the admin on private
+    and foreign-group chunks: 0 rows affected, nothing returned — and the
+    tamper provably does not stick (verified through the privileged engine)."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        upd = conn.execute(text(
+            "UPDATE document_chunks SET content = 'tampered'"
+            " WHERE content IN ('alice secret', 'GA chunk') RETURNING content"))
+        assert upd.rowcount == 0 and upd.fetchall() == []
+        dele = conn.execute(text(
+            "DELETE FROM document_chunks"
+            " WHERE content IN ('alice secret', 'GA chunk') RETURNING content"))
+        assert dele.rowcount == 0 and dele.fetchall() == []
+        conn.rollback()
+    contents = {r for r in admin_conn.execute(text(
+        "SELECT content FROM document_chunks"
+        " WHERE content IN ('alice secret', 'GA chunk')")).scalars()}
+    assert contents == {"alice secret", "GA chunk"}, "nothing changed"
+
+
+def test_admin_insert_into_private_and_group_documents_refused(app_engine, rls_world):
+    """No admin WITH CHECK on private or group scopes — not even for an
+    archived group's document."""
+    for key in ("bob_priv", "ga_doc", "ga2_doc"):
+        with app_connect(app_engine) as conn:
+            as_user(conn, rls_world["carol"])
+            with pytest.raises(Exception, match="row-level security"):
+                _insert_chunk(conn, rls_world[key])
+            conn.rollback()
+
+
+def test_archived_group_editor_can_neither_read_nor_write(app_engine, rls_world):
+    """P4b case 6: frank EDITS the archived GA2 — the group is INACTIVE, so
+    the editor-ness is dead until reactivation (H13 at write granularity)."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["frank"])
+        assert visible_contents(conn) == {"the org chunk"}
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["frank"])
+        with pytest.raises(Exception, match="row-level security"):
+            _insert_chunk(conn, rls_world["ga2_doc"])
+        conn.rollback()
+
+
+def test_disabled_owner_can_neither_read_nor_write_own_chunks(app_engine, rls_world):
+    """P4b case 7 (owner branch): eve is DISABLED — her identity grants no
+    read and no write on her OWN private chunks (the account cannot hold a
+    session; a stale/leaked context must not resurrect access either)."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["eve"])
+        assert visible_contents(conn) == {"the org chunk"}
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["eve"])
+        with pytest.raises(Exception, match="row-level security"):
+            _insert_chunk(conn, rls_world["eve_priv"])
+        conn.rollback()
+
+
+def test_disabled_member_cannot_read_group_chunks(app_engine, rls_world):
+    """P4b case 7 (membership branch): gina is a DISABLED member of the
+    ACTIVE group GA — her membership grants nothing while she is disabled."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["gina"])
+        assert visible_contents(conn) == {"the org chunk"}
+
+
+def test_active_admin_still_manages_org_chunks(app_engine, rls_world, admin_conn):
+    """The org branch keeps its active-admin manager (P4b case 8): carol
+    inserts, updates and deletes ORG chunks — and nothing else changed for
+    her: the foreign content above stays invisible throughout."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        _insert_chunk(conn, rls_world["org"], "admin org chunk")
+        upd = conn.execute(text(
+            "UPDATE document_chunks SET content = 'admin org chunk v2'"
+            " WHERE content = 'admin org chunk' RETURNING content"))
+        assert upd.rowcount == 1
+        dele = conn.execute(text(
+            "DELETE FROM document_chunks WHERE content = 'admin org chunk v2'"
+            " RETURNING content"))
+        assert dele.rowcount == 1
+        conn.commit()
+
+
+def test_admin_delete_any_is_the_documents_row_cascade(
+        app_engine, rls_world, admin_conn):
+    """P4b case 9 — the REWRITTEN C3 pin (DECLARED contract change): admin
+    delete-any works THROUGH the documents row (no RLS on documents at P4,
+    PART 0 0.3 — the app layer's can_manage governs it), and the FK CASCADE
+    (running as the table owner, bypassing row security) removes the
+    chunks. The admin never SELECTs the private chunks, before or after."""
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        assert "alice secret" not in visible_contents(conn)
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        result = conn.execute(text(
+            "DELETE FROM documents WHERE id = :d"), {"d": rls_world["alice_priv"]})
+        conn.commit()
+        assert result.rowcount == 1
+    n = admin_conn.execute(text(
+        "SELECT count(*) FROM document_chunks WHERE document_id = :d"),
+        {"d": rls_world["alice_priv"]}).scalar_one()
+    assert n == 0, "the cascade must have removed the chunks"
+    with app_connect(app_engine) as conn:
+        as_user(conn, rls_world["carol"])
+        assert "alice secret" not in visible_contents(conn)  # gone — and never visible

@@ -196,21 +196,49 @@ def world(db_session):
             "g1": g1, "g2": g2, "docs": docs}
 
 
-def _seed(store, world):
+def _vector_literal(content: str) -> str:
+    vec = _HashEmbedder().embed_documents([content])[0]
+    return "[" + ",".join(repr(float(v)) for v in vec) + "]"
+
+
+def _seed(store, world, admin_session=None):
     """One chunk per document via the store under test, each written under
-    the actor the RLS write policy expects (P4): org = admin, private =
-    owner, group = that group's editor (or admin for archived groups)."""
+    the actor the RLS write policy expects (P4): org = active admin,
+    private = owner, group = that group's editor.
+
+    P4b: the ARCHIVED group's chunk has NO app-layer writer anymore (an
+    inactive group's editor-ness is dead, and admins hold no private/group
+    branch) — on pgvector it is seeded through the PRIVILEGED engine (an
+    operator-era row; H13 keeps it in no audience). The pinecone leg keeps
+    store.add_chunks (the adapter ignores the context; metadata is stamped
+    from the document shape, so the fake behaves identically)."""
+    from sqlalchemy import text as sa_text
+
+    from app.rag.vector_backend import PgVectorStore
+
     actors = {
         "org": world["admin"], "alice_priv": world["alice"],
         "bob_priv": world["bob"], "g1_doc": world["alice"],
         "g2_doc": world["admin"],
     }
-    for key, text in [("org", ORG_TEXT), ("alice_priv", ALICE_TEXT),
-                      ("bob_priv", BOB_TEXT), ("g1_doc", G1_TEXT),
-                      ("g2_doc", G2_TEXT)]:
+    for key, chunk_text in [("org", ORG_TEXT), ("alice_priv", ALICE_TEXT),
+                            ("bob_priv", BOB_TEXT), ("g1_doc", G1_TEXT),
+                            ("g2_doc", G2_TEXT)]:
         doc = world["docs"][key]
+        if key == "g2_doc" and isinstance(store, PgVectorStore):
+            assert admin_session is not None, (
+                "pgvector leg needs admin_session to seed the archived "
+                "group's chunk (P4b: no app actor may write it)")
+            admin_session.execute(
+                sa_text(
+                    "INSERT INTO document_chunks"
+                    " (document_id, chunk_index, content, embedding, embedding_model)"
+                    " VALUES (:d, 0, :c, CAST(:v AS vector), 'text-embedding-3-small')"),
+                {"d": doc.id, "c": chunk_text, "v": _vector_literal(chunk_text)})
+            admin_session.commit()
+            continue
         store.add_chunks(
-            [type("C", (), {"page_content": text, "metadata": {}})()],
+            [type("C", (), {"page_content": chunk_text, "metadata": {}})()],
             doc_id=doc.id, scope=doc.scope,
             owner_id=doc.owner_id, source_name=doc.display_name,
             group_id=doc.group_id,
@@ -233,17 +261,17 @@ def test_both_adapters_satisfy_the_protocol(store):
     assert isinstance(store, VectorStore), type(store)
 
 
-def test_org_only_context_sees_only_org(store, world):
+def test_org_only_context_sees_only_org(store, world, admin_session):
     from app.services.access import ORG_ONLY
 
-    _seed(store, world)
+    _seed(store, world, admin_session)
     assert _ids(store, "contract", ORG_ONLY) == {str(world["docs"]["org"].id)}
 
 
-def test_user_with_one_active_group_sees_org_own_and_that_group_only(store, world):
+def test_user_with_one_active_group_sees_org_own_and_that_group_only(store, world, admin_session):
     from app.services.access import AccessContext
 
-    _seed(store, world)
+    _seed(store, world, admin_session)
     seen = _ids(store, "contract", AccessContext(user=world["alice"].id), k=10)
     assert seen == {
         str(world["docs"]["org"].id),
@@ -252,10 +280,10 @@ def test_user_with_one_active_group_sees_org_own_and_that_group_only(store, worl
     }, "alice must see org + her private + the ACTIVE group; never the archived G2"
 
 
-def test_user_with_no_groups_sees_org_and_own_only(store, world):
+def test_user_with_no_groups_sees_org_and_own_only(store, world, admin_session):
     from app.services.access import AccessContext
 
-    _seed(store, world)
+    _seed(store, world, admin_session)
     seen = _ids(store, "contract", AccessContext(user=world["bob"].id), k=10)
     assert seen == {
         str(world["docs"]["org"].id),
@@ -263,12 +291,12 @@ def test_user_with_no_groups_sees_org_and_own_only(store, world):
     }
 
 
-def test_archived_group_chunk_is_retrievable_by_nobody(store, world):
+def test_archived_group_chunk_is_retrievable_by_nobody(store, world, admin_session):
     """H13 through both engines: the archived G2's doc is in NO audience —
     not even its (former) member's."""
     from app.services.access import AccessContext
 
-    _seed(store, world)
+    _seed(store, world, admin_session)
     for uid in (world["alice"].id, world["bob"].id):
         assert str(world["docs"]["g2_doc"].id) not in _ids(
             store, "contract", AccessContext(user=uid), k=10
@@ -278,14 +306,14 @@ def test_archived_group_chunk_is_retrievable_by_nobody(store, world):
     assert str(world["docs"]["g2_doc"].id) not in _ids(store, "contract", ORG_ONLY)
 
 
-def test_membership_revoked_applies_to_the_next_search(store, world):
+def test_membership_revoked_applies_to_the_next_search(store, world, admin_session):
     """The resolver recomputes on every call — and the SQL predicate joins
     live rows. Revoking alice's G1 membership changes the NEXT search on
     BOTH backends (the §11.4 parity property)."""
     from app.services.access import AccessContext
     from sqlalchemy import delete as sa_delete
 
-    _seed(store, world)
+    _seed(store, world, admin_session)
     g1_id = world["g1"].id
     assert str(world["docs"]["g1_doc"].id) in _ids(
         store, "contract", AccessContext(user=world["alice"].id), k=10
@@ -324,11 +352,11 @@ def test_replace_semantics_fully_replace_the_document(store, world):
     assert ALICE_TEXT in texts
 
 
-def test_delete_document_is_idempotent(store, world):
+def test_delete_document_is_idempotent(store, world, admin_session):
     from app.services.access import AccessContext
 
     doc = world["docs"]["bob_priv"]
-    _seed(store, world)
+    _seed(store, world, admin_session)
     store.delete_document(doc.id, context=AccessContextFor(world["bob"].id))
     store.delete_document(doc.id, context=AccessContextFor(world["bob"].id))  # second call: no-op
     assert str(doc.id) not in _ids(store, "contract", AccessContext(user=world["bob"].id), k=10)
@@ -338,8 +366,8 @@ def test_delete_document_is_idempotent(store, world):
     )
 
 
-def test_missing_context_refuses_to_search(store, world):
-    _seed(store, world)
+def test_missing_context_refuses_to_search(store, world, admin_session):
+    _seed(store, world, admin_session)
     with pytest.raises(ValueError, match="[Cc]ontext"):
         store.search("contract", context=None)
 
@@ -357,14 +385,15 @@ def test_k_override_truncates(store, world):
     assert len(store.search("org", context=ORG_ONLY)) <= 4  # settings.top_k
 
 
-def test_copy_chunks_copies_without_reembedding(store, backend, world, db_session):
+def test_copy_chunks_copies_without_reembedding(store, backend, world, db_session,
+                                                admin_session):
     if backend != "pgvector":
         pytest.skip("Pinecone has no copy primitive and the cap blocks its reads; "
                     "copy lands on pgvector (P8) — the declared §2.1 gap")
     from app.services.access import AccessContext
 
     src = world["docs"]["alice_priv"]
-    _seed(store, world)
+    _seed(store, world, admin_session)
     target = Document(scope="private", owner_id=world["alice"].id,
                       display_name="alice-copy.md",
                       storage_path=f"uploads/{uuid4()}/x.md",

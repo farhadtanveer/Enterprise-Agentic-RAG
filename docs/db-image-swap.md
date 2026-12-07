@@ -222,9 +222,10 @@ same three URLs the suite uses (`TEST_DATABASE_URL`/`ALEMBIC_DATABASE_URL`
 /`TEST_ADMIN_URL`). Before the FIRST `docker compose up -d app` with this
 change, `rls-bootstrap.sql` must run on BOTH databases — it hands the
 pre-P4 objects' ownership over to `rag_owner` (default privileges + the
-explicit grants so `rag_app` can DML everything) — otherwise app-startup
-migration 0007 fails (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY` needs
-the table owner) and every app query fails on grants.
+explicit grants so `rag_app` can DML everything) — otherwise the
+app-startup migrations (0007 RLS + 0008 manage-scope fix) fail (`ALTER
+TABLE ... ENABLE ROW LEVEL SECURITY` needs the table owner) and every app
+query fails on grants.
 
 `bootstrap-existing.sql` (roles + passwords + extension) is NOT needed
 again on this cluster — the 2026-11-23 swap already ran it on `rag` and
