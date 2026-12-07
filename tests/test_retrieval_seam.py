@@ -236,3 +236,143 @@ def test_state_carries_access_context_not_a_filter_dict():
 
     assert "access_context" in AgentState.__annotations__
     assert "retrieval_filter" not in AgentState.__annotations__
+
+
+# --- P5.4: pool discipline extended to the search path (§11.6) --------------
+# Disclosure: §2.3's session-per-search was implemented WITH the merged
+# P5.1+P5.2 step, so these gates are REGRESSION pins (they passed on
+# arrival) — recorded honestly in docs/evidence/pgvector-p5-evidence.md.
+
+
+def test_search_session_is_short_lived_and_released(db_session, monkeypatch):
+    """A user-context search opens EXACTLY ONE short session (the audiences
+    read), closes it BEFORE the retriever runs, and holds NOTHING across a
+    SLOW search or after ask() — the §2.3/§A8 discipline at the seam."""
+    from tests.conftest import TEST_DATABASE_URL
+
+    from app.rag import vector_backend
+    from app.rag import workflow as wf
+    from app.rag.state import EvidenceGrade, RouteDecision
+    from tests.test_vectorstore_contract import _FakeStore
+
+    real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)
+    counts = {"opens": 0, "outstanding": 0, "peak": 0, "at_retriever": None}
+
+    class _CountingSession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            counts["outstanding"] -= 1
+            return self._inner.close()
+
+    def counting_factory(url=None):
+        counts["opens"] += 1
+        counts["outstanding"] += 1
+        counts["peak"] = max(counts["peak"], counts["outstanding"])
+        return _CountingSession(real_factory())
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_factory)
+
+    alice = uuid4()
+    fake = _FakeStore()
+    fake.add_documents(
+        [type("D", (), {"page_content": ORG_TEXT,
+                        "metadata": {"doc_id": "org", "read_access": ["org"],
+                                     "scope": "org", "source": "org.md"}})()],
+        ids=["org-0"],
+    )
+    import app.rag.vectorstore as vs
+
+    monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
+
+    class _SlowRetrieverStore:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def as_retriever(self, search_kwargs):
+            counts["at_retriever"] = counts["outstanding"]
+            inner = self._inner
+
+            class _R:
+                def invoke(self, _q):
+                    import time
+
+                    time.sleep(0.05)  # the slow search nothing may be held across
+                    return inner.as_retriever(search_kwargs).invoke(_q)
+
+            return _R()
+
+    monkeypatch.setattr(vs, "get_vectorstore", lambda: _SlowRetrieverStore(fake))
+
+    class FakeLLM:
+        def with_structured_output(self, schema, method=None):
+            class _S:
+                def invoke(self, prompt):
+                    if schema is RouteDecision:
+                        return RouteDecision(route="kb")
+                    return EvidenceGrade(grade="good")
+
+            return _S()
+
+        def invoke(self, prompt):
+            return type("R", (), {"content": "Answer."})()
+
+    monkeypatch.setattr(wf, "llm", lambda: FakeLLM())
+    out = wf.ask("q", access_context=AccessContext(user=alice))
+    assert out["source_used"] in ("private_kb", "direct", "kb")
+
+    assert counts["opens"] == 1, "exactly ONE audiences session per search"
+    assert counts["at_retriever"] == 0, "the session closed BEFORE the retriever ran"
+    assert counts["outstanding"] == 0, "nothing held after ask()"
+    assert counts["peak"] == 1, "never more than one concurrent seam session"
+
+
+def test_org_only_search_opens_zero_sessions(db_session, monkeypatch):
+    """ORG_ONLY needs no DB at all (D8) — the seam must not open a session."""
+    from tests.conftest import TEST_DATABASE_URL
+
+    from app.rag import vector_backend
+    from app.rag import workflow as wf
+    from app.rag.state import EvidenceGrade, RouteDecision
+    from tests.test_vectorstore_contract import _FakeStore
+
+    real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)
+    counts = {"opens": 0}
+
+    def counting_factory(url=None):
+        counts["opens"] += 1
+        return real_factory()
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_factory)
+
+    fake = _FakeStore()
+    fake.add_documents(
+        [type("D", (), {"page_content": ORG_TEXT,
+                        "metadata": {"doc_id": "org", "read_access": ["org"],
+                                     "scope": "org", "source": "org.md"}})()],
+        ids=["org-0"],
+    )
+    import app.rag.vectorstore as vs
+
+    monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
+
+    class FakeLLM:
+        def with_structured_output(self, schema, method=None):
+            class _S:
+                def invoke(self, prompt):
+                    if schema is RouteDecision:
+                        return RouteDecision(route="kb")
+                    return EvidenceGrade(grade="good")
+
+            return _S()
+
+        def invoke(self, prompt):
+            return type("R", (), {"content": "Answer."})()
+
+    monkeypatch.setattr(wf, "llm", lambda: FakeLLM())
+    wf.ask("q", access_context=ORG_ONLY)
+    assert counts["opens"] == 0, "ORG_ONLY must not touch the database"

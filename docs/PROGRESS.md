@@ -589,3 +589,17 @@ user-context search, closed before the retriever returns, checkedout()==0
 after ask() incl. a slow fake search; ORG_ONLY opens zero), A5.1 probes
 unchanged, full suite both modes, commit+push+CI, PROGRESS entry. Then
 P5.5, then P5.6.
+
+## 2026-12-07 — pgvector P5.4 DONE (pool discipline gates at the seam)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.4: two regression pins in tests/test_retrieval_seam.py — a counting session factory over the REAL test engine proves a user-context search opens EXACTLY ONE short session, closed BEFORE the retriever runs, peak 1 concurrent, nothing held after ask() (with a 0.05s slow fake search); ORG_ONLY opens ZERO sessions (D8). DEVIATION DISCLOSED: the task file's RED expectation was invalidated by the merged P5.1+P5.2 step (session-per-search was implemented there) — the gates are regression pins and passed on arrival; recorded in the evidence, nothing weakened. | (this commit) | Full suite **496 passed / 3 skipped** compose AND CI-mode (494 + 2 gates); A5.1 upload pool probes unchanged and green. |
+
+## EXACT NEXT STEP
+
+**P5.5** — resolver filter_for(user) DELETED (audiences_for stays; adapter
+filter_for owns the $in), access_resolver $in pins → audiences_for +
+adapter pins, retrieval_acl admin/fail-closed pins re-targeted, full
+suite both modes, commit+push+CI, PROGRESS entry. Then P5.6 (quota
+preflight → live b2.sh + g1.sh).

@@ -126,7 +126,26 @@ in quota/storage/groups/api tests — mechanical, assertions unchanged.
 
 ## P5.4 — pool discipline extended to search
 
-(to be filled by the P5.4 commit)
+**Disclosure (deviation from the task file's RED expectation, reported
+not hidden):** the task file expected RED ("the workflow never touches
+the adapter — sessions_opened 0 ≠ 1"). That expectation was written
+against PRE-P5.1 code and was invalidated by the merged P5.1+P5.2 step —
+§2.3's session-per-search (open → audiences read → close BEFORE the
+retriever) was implemented THERE. The §11.6 gates therefore land as
+REGRESSION PINS and passed on arrival. Nothing was weakened: the pins
+assert the exact discipline (one session, closed early, zero held across
+a slow search, zero for ORG_ONLY) at the counting-factory level.
+
+The two gates (tests/test_retrieval_seam.py):
+- `test_search_session_is_short_lived_and_released` — a counting session
+  factory over the REAL test engine + a SLOW fake retriever (0.05 s):
+  `opens == 1`, `outstanding == 0 at retriever-creation`, `peak == 1`,
+  `outstanding == 0` after ask().
+- `test_org_only_search_opens_zero_sessions` — ORG_ONLY opens ZERO
+  sessions (D8: no DB at all).
+
+GREEN: full suite **496 passed / 3 skipped** compose AND CI-mode (494 +
+2 gates). The A5.1 upload pool probes unchanged and green (same suite).
 
 ## P5.5 — declared pin sweep + full green
 
