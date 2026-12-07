@@ -227,4 +227,11 @@ fallback.
 
 ## §CI
 
-(to be filled after the CI run on this commit)
+- Merged P5.1+P5.2 (`87fa1cb`): run 47801215379 — success (test/sast/audit).
+- P5.3 (`b3de468`): run 47805613004 — success.
+- P5.4 (`e2fb3a7`): run 47807915232 — success.
+- P5.5 (`0676309`): run 47810582937 — success.
+- P5.6 record (`bdfb7c5`): run 47815878416 — success.
+
+Every pushed step kept CI green (test job on the pgvector service with
+both bootstrap SQL files, running the suite as rag_app under real RLS).

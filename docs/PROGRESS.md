@@ -615,3 +615,7 @@ P5.5, then P5.6.
 PASS/0 FAIL both; LLM spend disclosed). With those green, P5 is COMPLETE
 — STOP and report; Farhad reviews the seam before P6 (backfill + the
 golden-question gate). No further session work until then.
+
+CI: every P5 push green — 47801215379 (87fa1cb), 47805613004 (b3de468),
+47807915232 (e2fb3a7), 47810582937 (0676309), 47815878416 (bdfb7c5) —
+test/sast/audit success each (evidence §CI updated).
