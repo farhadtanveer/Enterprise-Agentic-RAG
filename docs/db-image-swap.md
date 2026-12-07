@@ -212,6 +212,46 @@ docker compose up -d app
 The old volume was never deleted and the dump stays as a second copy.
 Nothing in the new volume is consulted by the rollback path.
 
+## P4 upgrade note (two-role switch + RLS — run BEFORE the first `up` with P4 code)
+
+P4 (docs/pgvector-design.md §5) switches compose to the two-role split:
+the app service connects as **`rag_app`** (`DATABASE_URL`,
+`RAG_APP_PASSWORD`) and migrations run as **`rag_owner`**
+(`ALEMBIC_DATABASE_URL`, `RAG_OWNER_PASSWORD`) — the test service gets the
+same three URLs the suite uses (`TEST_DATABASE_URL`/`ALEMBIC_DATABASE_URL`
+/`TEST_ADMIN_URL`). Before the FIRST `docker compose up -d app` with this
+change, `rls-bootstrap.sql` must run on BOTH databases — it hands the
+pre-P4 objects' ownership over to `rag_owner` (default privileges + the
+explicit grants so `rag_app` can DML everything) — otherwise app-startup
+migration 0007 fails (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY` needs
+the table owner) and every app query fails on grants.
+
+`bootstrap-existing.sql` (roles + passwords + extension) is NOT needed
+again on this cluster — the 2026-11-23 swap already ran it on `rag` and
+`rag_test` — but the `rls-bootstrap.sql` step is new and idempotent:
+
+```bash
+NEWDB=$(docker compose ps -q db | xargs docker inspect --format '{{.Name}}' | tr -d '/')
+docker cp scripts/sql/rls-bootstrap.sql "$NEWDB":/tmp/rls-bootstrap.sql
+for DBNAME in rag rag_test; do
+  docker compose exec -T db psql -v ON_ERROR_STOP=1 -U rag -d "$DBNAME" \
+    -f /tmp/rls-bootstrap.sql
+done
+```
+
+(PowerShell: the loop becomes `foreach ($dbname in 'rag','rag_test') {
+docker compose exec -T db psql -v ON_ERROR_STOP=1 -U rag -d $dbname -f
+/tmp/rls-bootstrap.sql }`.)
+
+Fresh volumes need no manual step: `docker/initdb/03-roles.sh` now sets
+the same ownership/grants/default-privileges at first init. CI runs both
+SQL files against its throwaway service.
+
+Rollback of P4 alone: `git revert` the P4 commit (compose returns to the
+bootstrap role's URLs; the policies on `document_chunks` are inert for
+the bootstrap role and can stay — or `alembic downgrade 0006` as
+`rag_owner` drops them). No data changes at P4.
+
 ## Status (filled by the operator)
 
 - 2026-11-23: swap EXECUTED and verified — old volume intact (safety
@@ -224,6 +264,6 @@ Nothing in the new volume is consulted by the rollback path.
 ## CI (no operator action)
 
 The CI `test` job swaps its service image to `pgvector/pgvector:pg18` and
-runs `scripts/sql/bootstrap-existing.sql` against its throwaway Postgres
-before the suite (ci.yml) — the same file the operator runs, so the two
-paths cannot drift.
+runs `scripts/sql/bootstrap-existing.sql` AND `scripts/sql/rls-bootstrap.sql`
+against its throwaway Postgres before the suite (ci.yml) — the same files
+the operator runs, so the two paths cannot drift.

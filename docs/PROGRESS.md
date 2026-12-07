@@ -512,3 +512,28 @@ bypass/write-policy suites) ONLY on Farhad's review of P3. STOP now.
 
 CI confirmed on the P3 commit (4fcda8d): **test success, sast success,
 audit success** (evidence §CI updated).
+
+## 2026-12-07 — pgvector P4 complete (RLS on document_chunks) — resumed from the interrupted session
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P4: migration 0007 (app_can_read_chunk/app_can_manage_chunk — STABLE, SECURITY INVOKER, distinct p_ params per PART 0 0.1; ENABLE RLS without FORCE per DECISION #2; SELECT+INSERT/UPDATE/DELETE policies TO rag_app) + scripts/sql/rls-bootstrap.sql (default privileges + ownership handover + grants; TRUNCATE deliberately ungranted) + 03-roles.sh fresh-volume parity + compose/CI two-role switch (DATABASE_URL→rag_app, ALEMBIC→rag_owner, TEST_ADMIN_URL→bootstrap) + conftest three-URL split (migrate as owner, truncate via bootstrap, tests run AS rag_app under real RLS) + vector_backend: write/copy/count methods take AccessContext, PgVectorStore._begin sets app.user_id transaction-LOCAL as first statement (§5.3) | (this commit) | RED first: the four §5.5 core assertions executed directly at 0006 — no-context read saw ALL rows, alice saw GB's chunk (the mandated shadowing-class leak), no-context INSERT succeeded, bob saw alice's secret — then rebuilt through the REAL 0007 upgrade and the identical probe returned org-only. Full suite **474 passed / 3 skipped** compose AND CI-mode (450 + 24 RLS tests); no-root-files.sh PASS. Zero Pinecone calls, zero LLM/embedding calls. |
+| Session's own gaps closed before the green run (found by cross-checking the design, not by failing tests): §5.5 #2 RESET-app.user_id-mid-transaction test and §5.5 #7 exact cross-user visible-set test ADDED to the RLS suite (24 total); count_chunks gained context (a context-less count under RLS sees only org rows — the copy test's assertion had degenerated to vacuous 0==0; DECLARED); test_pgvector_schema behavioral tests moved to the new privileged admin_session fixture (they pin DDL semantics, not access — DECLARED); FK-refusal contract test widened to the RLS-first refusal (DECLARED); contract-suite seeding names the actor the write policy expects (org=admin, group=editor). | (same commit) | Declared contract changes enumerated in docs/evidence/pgvector-p4-evidence.md §"Declared contract changes" — none weakened; the count fix makes the assertion STRICTER (== 1 pinned). |
+| Evidence | (same commit) | docs/evidence/pgvector-p4-evidence.md: deliverables table, the RED probe record (commands/expected/actual), GREEN table, §5.5 coverage map, contract-change declarations, environment disclosures (Docker started; rag_test truncate incl. alembic_version re-stamp; dev `rag` DB and Pinecone untouched). |
+
+Operator handoff (docs/db-image-swap.md §"P4 upgrade note", NOT executed by
+the session): run scripts/sql/rls-bootstrap.sql on `rag` AND `rag_test`
+before the first `docker compose up -d app` with this code — the app
+connects as rag_app and startup migration 0007 needs rag_owner to own the
+tables. rag_test is ALREADY bootstrapped (roles from the 2026-11-23 swap,
+rls-bootstrap + 0007 applied this session).
+
+## EXACT NEXT STEP
+
+**pgvector P4 COMPLETE — STOP and report to Farhad.** The §12.3 checkpoint
+is HIS RLS review before P5 (seam switch: AccessContext into graph state,
+A14.8 suite green with the declared pin changes). Mutation targets
+M-V5/M-V6/M-V7 remain for a later consolidated mutation pass (the P2/P3/P4
+checkpoints gate on suites, not mutations — recorded here so it is not
+silently dropped). Watch CI on the P4 commit; update evidence §CI on
+confirmation.

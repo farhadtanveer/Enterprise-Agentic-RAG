@@ -62,7 +62,15 @@ services:
       # anything in the bind-mounted .env (pydantic-settings precedence).
       # A POSTGRES_PASSWORD with URL-special chars must be %-encoded here
       # (see .env.example).
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}@db:5432/${POSTGRES_DB:-rag}
+      # P4 (docs/pgvector-design.md §5.1): the app connects as the LEAST-
+      # privileged runtime role rag_app (row-level security applies to
+      # everything it touches); migrations run as the OWNER role rag_owner
+      # (only the owner can migrate and attach RLS policies). The operator
+      # must run scripts/sql/rls-bootstrap.sql on the database BEFORE the
+      # first restart with this change (grants + ownership handover) —
+      # docs/db-image-swap.md §"P4 upgrade note".
+      DATABASE_URL: postgresql+psycopg://rag_app:${RAG_APP_PASSWORD:?RAG_APP_PASSWORD must be set in .env (P4 switch)}@db:5432/${POSTGRES_DB:-rag}
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://rag_owner:${RAG_OWNER_PASSWORD:?RAG_OWNER_PASSWORD must be set in .env (P4 switch)}@db:5432/${POSTGRES_DB:-rag}
       # Default false for plain-http dev (browsers reject Secure cookies on
       # http://127.0.0.1:8081); set COOKIE_SECURE=true in .env to override.
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
@@ -99,10 +107,13 @@ services:
     # tmp_path in the container's own /tmp).
     user: "1000:1000"
     environment:
-      # Interpolated (not hardcoded rag:rag) so a .env password change
-      # propagates; fails loudly when POSTGRES_PASSWORD is unset.
-      TEST_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}@db:5432/rag_test
-      ALEMBIC_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}@db:5432/rag_test
+      # P4 two-role split (docs/pgvector-design.md §5.1): the suite runs as
+      # the APP role (RLS applies exactly as production), migrations run as
+      # the OWNER role, and the per-test TRUNCATE uses the bootstrap role
+      # (TRUNCATE bypasses row security and is never granted to rag_app).
+      TEST_DATABASE_URL: postgresql+psycopg://rag_app:${RAG_APP_PASSWORD:?RAG_APP_PASSWORD must be set in .env (P4 switch)}@db:5432/rag_test
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://rag_owner:${RAG_OWNER_PASSWORD:?RAG_OWNER_PASSWORD must be set in .env (P4 switch)}@db:5432/rag_test
+      TEST_ADMIN_URL: postgresql+psycopg://${POSTGRES_USER:-rag}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}@db:5432/rag_test
     depends_on:
       db:
         condition: service_healthy

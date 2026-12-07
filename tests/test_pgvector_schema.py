@@ -12,6 +12,13 @@ Probes that only read the catalog run in always-rolled-back transactions;
 behavioral tests (defaults, cascade) use the production-semantics
 db_session fixture. Tests are RED before migration 0006 exists (the table
 is absent) — the RED run is recorded in docs/evidence/pgvector-p2-evidence.md.
+
+P4 (DECLARED contract change, RLS on document_chunks): the behavioral
+tests' CHUNK writes moved to the privileged admin_session fixture — they
+pin DDL semantics (defaults, the dimension lock, FK constraints,
+cascades), not access control, and as rag_app with no actor identity the
+INSERT would be refused by the new write policy for the wrong reason.
+Documents (no RLS at P4, PART 0 0.3) are still written through db_session.
 """
 import pytest
 from sqlalchemy import text
@@ -157,7 +164,7 @@ def _embedding_1536(value="0.1") -> str:
     return "[" + ",".join([value] * 1536) + "]"
 
 
-def _make_chunk(db_session, doc, index=0, content="vpn reset steps", page=None,
+def _make_chunk(session, doc, index=0, content="vpn reset steps", page=None,
                 embedding=None, **overrides):
     embedding = embedding if embedding is not None else _embedding_1536()
     from app.models.document_chunk import DocumentChunk
@@ -171,50 +178,50 @@ def _make_chunk(db_session, doc, index=0, content="vpn reset steps", page=None,
         embedding_model="text-embedding-3-small",
         **overrides,
     )
-    db_session.add(chunk)
-    db_session.commit()
+    session.add(chunk)
+    session.commit()
     return chunk
 
 
-def test_defaults_embedding_version_1_and_created_at_now(db_session):
+def test_defaults_embedding_version_1_and_created_at_now(db_session, admin_session):
     doc = _make_document(db_session)
-    chunk = _make_chunk(db_session, doc)
+    chunk = _make_chunk(admin_session, doc)
     assert chunk.embedding_version == 1
     assert chunk.created_at is not None
 
 
-def test_generated_matches_to_tsvector_simple(db_session):
+def test_generated_matches_to_tsvector_simple(db_session, admin_session):
     doc = _make_document(db_session)
-    chunk = _make_chunk(db_session, doc, content="Reset the VPN tunnel first")
+    chunk = _make_chunk(admin_session, doc, content="Reset the VPN tunnel first")
     expr = db_session.execute(
         text("SELECT to_tsvector('simple', 'Reset the VPN tunnel first')")
     ).scalar_one()
     assert chunk.generated == expr
 
 
-def test_embedding_dimension_is_locked_at_1536(db_session):
+def test_embedding_dimension_is_locked_at_1536(db_session, admin_session):
     """Design §3: the column is dimension-LOCKED — a different-dimension
     insert (e.g. from a model change) must fail loudly, never silently
     truncate. A model change needs the §7 dual-column procedure."""
     from sqlalchemy.exc import DataError
 
     doc = _make_document(db_session)
-    db_session.add(
+    admin_session.add(
         _Chunk(document_id=doc.id, chunk_index=0, content="x",
                embedding="[0.1,0.2,0.3]", embedding_model="text-embedding-3-small")
     )
     with pytest.raises(DataError):
-        db_session.commit()
+        admin_session.commit()
 
 
-def test_fk_rejects_chunks_for_unknown_documents(db_session):
+def test_fk_rejects_chunks_for_unknown_documents(db_session, admin_session):
     from uuid import uuid4
 
     from sqlalchemy.exc import IntegrityError
 
     from app.models.document_chunk import DocumentChunk
 
-    db_session.add(
+    admin_session.add(
         DocumentChunk(
             document_id=uuid4(),  # no documents row
             chunk_index=0,
@@ -224,16 +231,16 @@ def test_fk_rejects_chunks_for_unknown_documents(db_session):
         )
     )
     with pytest.raises(IntegrityError):
-        db_session.commit()
+        admin_session.commit()
 
 
-def test_content_is_required_page_is_optional(db_session):
+def test_content_is_required_page_is_optional(db_session, admin_session):
     doc = _make_document(db_session)
     from sqlalchemy.exc import IntegrityError
 
     from app.models.document_chunk import DocumentChunk
 
-    db_session.add(
+    admin_session.add(
         DocumentChunk(
             document_id=doc.id,
             chunk_index=0,
@@ -243,21 +250,23 @@ def test_content_is_required_page_is_optional(db_session):
         )
     )
     with pytest.raises(IntegrityError):
-        db_session.commit()
-    db_session.rollback()
-    chunk = _make_chunk(db_session, doc, content="pdf chunk with a page", page=7)
+        admin_session.commit()
+    admin_session.rollback()
+    chunk = _make_chunk(admin_session, doc, content="pdf chunk with a page", page=7)
     assert chunk.page == 7
-    chunk = _make_chunk(db_session, doc, index=1, content="text chunk", page=None)
+    chunk = _make_chunk(admin_session, doc, index=1, content="text chunk", page=None)
     assert chunk.page is None
 
 
-def test_delete_document_cascades_chunks(db_session):
+def test_delete_document_cascades_chunks(db_session, admin_session):
     doc = _make_document(db_session)
-    _make_chunk(db_session, doc, index=0)
-    _make_chunk(db_session, doc, index=1, content="second chunk")
+    _make_chunk(admin_session, doc, index=0)
+    _make_chunk(admin_session, doc, index=1, content="second chunk")
     db_session.delete(doc)
     db_session.commit()
-    remaining = db_session.execute(
+    # the privileged engine counts (RLS binds only the app role; the FK
+    # CASCADE itself runs as the table owner and bypasses row security)
+    remaining = admin_session.execute(
         text("SELECT count(*) FROM document_chunks WHERE document_id = :d"),
         {"d": doc.id},
     ).scalar_one()

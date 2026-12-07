@@ -26,13 +26,26 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-'
 	  END IF;
 	END
 	$roles$;
+EOSQL
+
+for db in "$POSTGRES_DB" rag_test; do
+	psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$db" <<-'EOSQL'
 	-- Baseline grants ONLY (PG15+: CREATE on schema public is revoked from
-	-- PUBLIC by default). rag_owner will own/migrate the schema; rag_app is
-	-- the future runtime DML role (P4 adds its real grants and the URL
-	-- switch — nothing else is granted here, on purpose).
+	-- PUBLIC by default). rag_owner owns/migrates the schema (P4 switches
+	-- ALEMBIC_DATABASE_URL to it); rag_app is the runtime DML role (P4
+	-- switches DATABASE_URL to it). DEFAULT PRIVILEGES make every table
+	-- rag_owner creates LATER (compose app startup migrations) grantable to
+	-- rag_app AT BIRTH — the fresh-volume path never needs
+	-- scripts/sql/rls-bootstrap.sql's REASSIGN/explicit grants.
 	GRANT USAGE, CREATE ON SCHEMA public TO rag_owner;
 	GRANT USAGE ON SCHEMA public TO rag_app;
+	ALTER DEFAULT PRIVILEGES FOR ROLE rag_owner IN SCHEMA public
+	  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO rag_app;
+	ALTER DEFAULT PRIVILEGES FOR ROLE rag_owner IN SCHEMA public
+	  GRANT USAGE, SELECT ON SEQUENCES TO rag_app;
+	ALTER SCHEMA public OWNER TO rag_owner;
 EOSQL
+done
 
 set_password() { # $1 = role, $2 = password env var name
 	local role="$1" var="$2" pw="${!2:-}"

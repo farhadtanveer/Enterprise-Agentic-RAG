@@ -47,29 +47,41 @@ class VectorStore(Protocol):
     Pinecone: never did — the declared gap)."""
 
     def add_chunks(self, chunks: list[Document], *, doc_id, scope: str,
-                   owner_id, source_name: str, group_id) -> int:
+                   owner_id, source_name: str, group_id,
+                   context: AccessContext) -> int:
         """Stamp ACL metadata (today vectorstore.py:151-199), embed, persist.
-        Replace semantics INCLUDED: chunks of doc_id are fully replaced."""
+        Replace semantics INCLUDED: chunks of doc_id are fully replaced.
+        ``context`` (P4 amendment of §2.1 — DECLARED): the actor whose
+        identity the backend enforces — the RLS write policy needs it, and
+        a caller that cannot name the actor has no business writing."""
 
-    def delete_document(self, doc_id) -> None:
-        """Idempotent delete of every chunk of doc_id (today :202-211)."""
+    def delete_document(self, doc_id, *, context: AccessContext) -> None:
+        """Idempotent delete of every chunk of doc_id (today :202-211);
+        C3 admin delete-any rides the admin context, owner delete rides
+        theirs."""
 
     def search(self, query_text: str, *, context: AccessContext,
                k: int | None = None) -> list[Document]:
         """Embed query_text, k-NN restricted to the context's audience
         (§A7: refuses a missing context; ORG_ONLY sees ONLY org rows)."""
 
-    def copy_chunks(self, source_doc_id, target_doc_id) -> int:
-        """Chunk rows copied WITHOUT re-embedding (Part B share-copy, §10)."""
+    def copy_chunks(self, source_doc_id, target_doc_id, *,
+                    context: AccessContext) -> int:
+        """Chunk rows copied WITHOUT re-embedding (Part B share-copy, §10);
+        the approving editor's context (Part B share flow)."""
 
     def replace_document(self, doc_id, chunks: list[Document], *, scope: str,
-                         owner_id, source_name: str, group_id) -> int:
+                         owner_id, source_name: str, group_id,
+                         context: AccessContext) -> int:
         """New content replaces old (C6); on pgvector inside ONE
         transaction — the C6 call-order test becomes a transaction-
         boundary test (§10)."""
 
-    def count_chunks(self, doc_id) -> int:
-        """Exact per-document probe (the A5.4 lesson: never stats counters)."""
+    def count_chunks(self, doc_id, *, context: AccessContext) -> int:
+        """Exact per-document probe (the A5.4 lesson: never stats counters).
+        An audience-filtered READ like every other (P4): context-less it
+        would silently see ONLY org rows under RLS — count 0 for every
+        private/group document — so the actor is part of the contract."""
 
 
 class _UserRef:
@@ -108,7 +120,10 @@ class PineconeVectorStoreAdapter:
         return {"read_access": {"$in": audiences}}
 
     def add_chunks(self, chunks, *, doc_id, scope, owner_id, source_name,
-                   group_id) -> int:
+                   group_id, context) -> int:
+        # context accepted and IGNORED: in the Pinecone era enforcement is
+        # the stamped metadata + the query filter (the routes' can_manage
+        # checks); RLS (P4+) makes the context load-bearing on pgvector.
         import app.rag.vectorstore as vs
 
         vs.add_documents(
@@ -119,7 +134,7 @@ class PineconeVectorStoreAdapter:
         )
         return len(chunks)
 
-    def delete_document(self, doc_id) -> None:
+    def delete_document(self, doc_id, *, context) -> None:
         import app.rag.vectorstore as vs
 
         vs.delete_document_vectors(str(doc_id))
@@ -140,16 +155,16 @@ class PineconeVectorStoreAdapter:
         )
 
     def replace_document(self, doc_id, chunks, *, scope, owner_id,
-                         source_name, group_id) -> int:
+                         source_name, group_id, context) -> int:
         # The Pinecone-era order: delete-then-add across two external calls
         # (the window C6's ordering existed to bound). On pgvector this is
         # one transaction (see PgVectorStore).
-        self.delete_document(doc_id)
+        self.delete_document(doc_id, context=context)
         return self.add_chunks(chunks, doc_id=doc_id, scope=scope,
                                owner_id=owner_id, source_name=source_name,
-                               group_id=group_id)
+                               group_id=group_id, context=context)
 
-    def count_chunks(self, doc_id) -> int:
+    def count_chunks(self, doc_id, *, context) -> int:
         # Pinecone cannot count-by-doc_id without reads (ids do not encode
         # doc_id). Declared gap; the pgvector backend implements it.
         raise NotImplementedError(
@@ -159,17 +174,33 @@ class PineconeVectorStoreAdapter:
 
 
 class PgVectorStore:
-    """Postgres + pgvector (migration 0006): exact KNN with the derived
-    access predicate (§3/§4 — HNSW only after the measured decision rule).
-    Vectors bind as '[f1,f2,...]' strings cast ::vector — floats only, no
-    injection surface, NO pgvector-python dependency (§2.2). The embedder
-    is injectable (the contract suite uses a deterministic fake); the
-    default resolves lazily to the OpenAI-compatible embeddings (§7) at
-    first use — importing this module never needs an API key."""
+    """Postgres + pgvector (migration 0006; RLS from 0007/P4): exact KNN
+    with the derived access predicate (§3/§4 — HNSW only after the measured
+    decision rule). Vectors bind as '[f1,f2,...]' strings cast ::vector —
+    floats only, no injection surface, NO pgvector-python dependency (§2.2).
+    The embedder is injectable (the contract suite uses a deterministic
+    fake); the default resolves lazily to the OpenAI-compatible embeddings
+    (§7) at first use — importing this module never needs an API key.
+
+    Identity (§5.3, P4): EVERY session begins with
+    ``set_config('app.user_id', <uid>, is_local => true)`` when the context
+    carries a user — transaction-scoped, so the shared pool never leaks an
+    identity across checkouts. No user in the context (ORG_ONLY) means the
+    setting is simply absent: the read policy passes ONLY org rows and the
+    write policy passes NOTHING (fail closed, PART 0 0.2)."""
 
     def __init__(self, session_factory=None, embedder=None):
         self.session_factory = session_factory or get_sessionmaker
         self._embedder = embedder
+
+    @staticmethod
+    def _begin(db: DBSession, context: AccessContext | None) -> None:
+        """First statement of the transaction: the caller's identity,
+        transaction-local (§5.3). A missing/empty setting is a NULL uuid in
+        the policies: org-only reads and NO writes — fail closed."""
+        if context is not None and context.user is not None:
+            db.execute(text("SELECT set_config('app.user_id', :uid, true)"),
+                       {"uid": str(context.user)})
 
     def _embed(self):
         if self._embedder is None:
@@ -219,12 +250,13 @@ class PgVectorStore:
     )
 
     def add_chunks(self, chunks, *, doc_id, scope, owner_id, source_name,
-                   group_id) -> int:
+                   group_id, context) -> int:
         chunks = list(chunks)
         vectors = self._embed().embed_documents([c.page_content for c in chunks])
         model = get_settings().embedding_model
         literals = [self._checked_literal(v) for v in vectors]
         db: DBSession = self.session_factory()
+        self._begin(db, context)
         try:
             # replace semantics INCLUDED (§2.1) — delete-then-insert inside
             # ONE transaction: a crash leaves old or new, never neither.
@@ -248,8 +280,9 @@ class PgVectorStore:
         finally:
             db.close()
 
-    def delete_document(self, doc_id) -> None:
+    def delete_document(self, doc_id, *, context) -> None:
         db: DBSession = self.session_factory()
+        self._begin(db, context)
         try:
             db.execute(text("DELETE FROM document_chunks WHERE document_id = :d"),
                        {"d": doc_id})
@@ -271,6 +304,7 @@ class PgVectorStore:
         literal = self._checked_literal(qvec)
         k = k if k is not None else get_settings().top_k
         db: DBSession = self.session_factory()
+        self._begin(db, context)
         try:
             rows = db.execute(self._SEARCH_SQL, {
                 "uid": context.user, "qvec": literal, "k": k,
@@ -279,8 +313,10 @@ class PgVectorStore:
         finally:
             db.close()
 
-    def copy_chunks(self, source_doc_id, target_doc_id) -> int:
+    def copy_chunks(self, source_doc_id, target_doc_id, *,
+                    context: AccessContext) -> int:
         db: DBSession = self.session_factory()
+        self._begin(db, context)
         try:
             result = db.execute(text(
                 "INSERT INTO document_chunks"
@@ -299,16 +335,17 @@ class PgVectorStore:
             db.close()
 
     def replace_document(self, doc_id, chunks, *, scope, owner_id,
-                         source_name, group_id) -> int:
+                         source_name, group_id, context) -> int:
         # C6's guarantee on ONE transaction: a crash leaves the old version
         # or the new one, never neither and never both (§10 — the call-order
         # pin becomes a transaction-boundary pin).
         return self.add_chunks(chunks, doc_id=doc_id, scope=scope,
                                owner_id=owner_id, source_name=source_name,
-                               group_id=group_id)
+                               group_id=group_id, context=context)
 
-    def count_chunks(self, doc_id) -> int:
+    def count_chunks(self, doc_id, *, context) -> int:
         db: DBSession = self.session_factory()
+        self._begin(db, context)
         try:
             return int(db.execute(
                 text("SELECT count(*) FROM document_chunks WHERE document_id = :d"),

@@ -30,8 +30,11 @@ $do$;
 ALTER ROLE rag_owner PASSWORD :'owner_pw';
 ALTER ROLE rag_app PASSWORD :'app_pw';
 
--- Baseline grants (same policy as docker/initdb/03-roles.sh; P4 adds the
--- rest). PG15+: CREATE on schema public is revoked from PUBLIC.
+-- Baseline grants (same policy as docker/initdb/03-roles.sh). PG15+:
+-- CREATE on schema public is revoked from PUBLIC. The P4 role switch
+-- additionally needs scripts/sql/rls-bootstrap.sql (ownership handover +
+-- grants) AFTER this file — compose DATABASE_URL runs as rag_app and
+-- migrations as rag_owner; see docs/db-image-swap.md "P4 upgrade note".
 GRANT USAGE, CREATE ON SCHEMA public TO rag_owner;
 GRANT USAGE ON SCHEMA public TO rag_app;
 

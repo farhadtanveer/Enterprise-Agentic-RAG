@@ -26,22 +26,34 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
-      TEST_DATABASE_URL: postgresql+psycopg://rag:rag@localhost:5433/rag_test
+      # P4 two-role split (docs/pgvector-design.md §5.1): tests run as the
+      # APP role (RLS applies), migrations as the OWNER role, truncation via
+      # the bootstrap role (TRUNCATE is never granted to rag_app).
+      TEST_DATABASE_URL: postgresql+psycopg://rag_app:ci-throwaway@localhost:5433/rag_test
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://rag_owner:ci-throwaway@localhost:5433/rag_test
+      TEST_ADMIN_URL: postgresql+psycopg://rag:rag@localhost:5433/rag_test
     steps:
       - uses: actions/checkout@v4
-      # P1: CI boots a fresh cluster with NO initdb mount (Actions services
+      # CI boots a fresh cluster with NO initdb mount (Actions services
       # cannot mount files), so the extension + roles come from the SAME
-      # idempotent file the operator uses (scripts/sql/
-      # bootstrap-existing.sql — docs/db-image-swap.md, no drift). The
-      # password values are CI-throwaway creds for a container that dies
-      # with the job (same posture as POSTGRES_PASSWORD: rag above); the
-      # roles stay UNUSED until P4.
-      - name: Bootstrap pgvector extension + roles (bootstrap-existing.sql)
+      # idempotent files the operator uses (scripts/sql/ — docs/db-image-
+      # swap.md, no drift). The password values are CI-throwaway creds for
+      # a container that dies with the job (same posture as
+      # POSTGRES_PASSWORD: rag above). bootstrap-existing creates the roles
+      # + extension; rls-bootstrap sets the ownership/grants/default-
+      # privileges the P4 role switch needs (REASSIGN is a no-op here —
+      # nothing is owned by rag yet; the DEFAULT PRIVILEGES make every
+      # table conftest's rag_owner migrations create grantable to rag_app
+      # at birth).
+      - name: Bootstrap pgvector roles + extension + RLS grants
         run: >
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client &&
           PGPASSWORD=rag psql -h localhost -p 5433 -U rag -d rag_test
           -v ON_ERROR_STOP=1 -v owner_pw=ci-throwaway -v app_pw=ci-throwaway
-          -f scripts/sql/bootstrap-existing.sql
+          -f scripts/sql/bootstrap-existing.sql &&
+          PGPASSWORD=rag psql -h localhost -p 5433 -U rag -d rag_test
+          -v ON_ERROR_STOP=1
+          -f scripts/sql/rls-bootstrap.sql
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'

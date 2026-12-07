@@ -51,6 +51,14 @@ from sqlalchemy.orm import Session
 from app.core.db import Base
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
+# P4 (docs/pgvector-design.md §5.1): the two-role split reaches the suite —
+# tests run as the APP ROLE (rag_app: row-level security applies, exactly as
+# in production), the schema is brought up / migrated as the OWNER role
+# (rag_owner — it must own the tables to migrate them and attach policies),
+# and the TRUNCATE fixture uses the privileged bootstrap role (TRUNCATE is
+# deliberately NOT granted to rag_app: it bypasses row security entirely).
+ALEMBIC_URL = os.environ.get("ALEMBIC_DATABASE_URL", "")
+TEST_ADMIN_URL = os.environ.get("TEST_ADMIN_URL", "")
 
 
 def _alembic_upgrade_head(url: str) -> None:
@@ -65,8 +73,28 @@ def _alembic_upgrade_head(url: str) -> None:
 
 
 @pytest.fixture(scope="session")
+def admin_engine():
+    """Privileged engine (the bootstrap role): the ONLY truncate writer.
+    Row-level security does not bind superusers, and TRUNCATE is a
+    table-level wipe that ignores row policies — by design it is never
+    granted to rag_app, so cleanup must use this engine (§5.2/§5.3)."""
+    if not TEST_ADMIN_URL:
+        pytest.fail(
+            "TEST_ADMIN_URL is not set (the bootstrap role's URL — the role "
+            "compose names POSTGRES_USER). The suite truncates via it "
+            "because rag_app must never hold TRUNCATE (P4, RLS bypasses). "
+            "docker compose --profile test run --rm test sets it."
+        )
+    from app.core.db import get_engine
+
+    return get_engine(TEST_ADMIN_URL)
+
+
+@pytest.fixture(scope="session")
 def pg_engine():
-    """Schema-at-head engine for the whole test session (§A11 fixture plan)."""
+    """Schema-at-head engine for the whole test session (§A11 fixture plan) —
+    the APP role's engine: everything below it runs under row-level security
+    exactly as production does (P4)."""
     if not TEST_DATABASE_URL:
         pytest.fail(
             "TEST_DATABASE_URL is not set. DB tests run inside the compose "
@@ -74,14 +102,21 @@ def pg_engine():
             "docker compose --profile test run --rm test  "
             "(see docs/dev-testing.md)"
         )
+    if not ALEMBIC_URL:
+        pytest.fail(
+            "ALEMBIC_DATABASE_URL is not set (the OWNER role's URL — from "
+            "P4 migrations run as rag_owner, never as the app role: only "
+            "the owner can migrate and attach RLS policies). "
+            "docker compose --profile test run --rm test sets it."
+        )
     from app.core.db import get_engine
 
-    _alembic_upgrade_head(TEST_DATABASE_URL)
+    _alembic_upgrade_head(ALEMBIC_URL)
     return get_engine(TEST_DATABASE_URL)
 
 
 @pytest.fixture()
-def db_session(pg_engine):
+def db_session(pg_engine, admin_engine):
     """One test = one clean database (§A11): TRUNCATE all tables up front,
     then run against REAL commits — production session semantics.
 
@@ -93,18 +128,25 @@ def db_session(pg_engine):
     B6 admin tests (a revoked-sessions sequence went invisibly empty).
     Truncate-per-test is statement-type agnostic: Core ``update``/
     ``delete`` (throttle, revoke, conversation delete) behave exactly as
-    in production. Isolation comes from the truncate, not from rollback."""
+    in production. Isolation comes from the truncate, not from rollback.
+
+    P4: the truncate runs on the PRIVILEGED engine (superuser — TRUNCATE
+    bypasses RLS by design and is never granted to the app role); the
+    session itself stays on the APP-role engine, so every test runs under
+    row-level security exactly as production does."""
     import app.models  # noqa: F401 — register every table on Base.metadata
 
-    connection = pg_engine.connect()
+    admin_conn = admin_engine.connect()
     tables = ", ".join(
         f'"{t.name}"' for t in reversed(Base.metadata.sorted_tables)
     )
-    connection.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+    admin_conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
     # commit the truncate: without this it stays an open connection-level
     # transaction that every session then JOINS — route-level rollback()
     # would wipe the whole test's data (exactly what the B6 tests caught)
-    connection.commit()
+    admin_conn.commit()
+    admin_conn.close()
+    connection = pg_engine.connect()
     session = Session(bind=connection, expire_on_commit=False)
 
     yield session
@@ -129,4 +171,27 @@ def joined_session_factory(db_session):
         return _Session(bind=connection, expire_on_commit=False)
 
     return factory
+
+
+@pytest.fixture()
+def admin_session(db_session, admin_engine):
+    """Privileged ORM session (the bootstrap role — RLS never binds it)
+    FOR TESTS WHOSE SUBJECT IS DDL BEHAVIOR of an RLS-bound table — column
+    defaults, the dimension lock, FK constraints, cascades — and for any
+    seeding that must bypass row security (the RLS suite seeds its world
+    with raw SQL through its own privileged connection).
+
+    P4 (tests/test_pgvector_schema.py): those schema tests pin DDL
+    semantics, not access control — as rag_app with no actor identity the
+    INSERT would be refused by the write policy for the wrong reason.
+    Access tests never use this fixture: under row security, the app role
+    is the only honest actor."""
+    connection = admin_engine.connect()
+    session = Session(bind=connection, expire_on_commit=False)
+
+    yield session
+
+    session.close()
+    connection.rollback()  # discard any uncommitted leftovers
+    connection.close()
 

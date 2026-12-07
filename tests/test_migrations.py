@@ -12,13 +12,14 @@ import pytest
 from sqlalchemy import text
 
 TEST_URL = os.environ.get("TEST_DATABASE_URL", "")
+ALEMBIC_URL = os.environ.get("ALEMBIC_DATABASE_URL") or TEST_URL
 
 
 @pytest.fixture(scope="module")
 def alembic_cfg():
-    if not TEST_URL:
+    if not ALEMBIC_URL:
         pytest.fail(
-            "TEST_DATABASE_URL is not set. DB tests run inside the compose "
+            "ALEMBIC_DATABASE_URL is not set. DB tests run inside the compose "
             "network (the dev DB has no host port by design): "
             "docker compose --profile test run --rm test  "
             "(see docs/dev-testing.md)"
@@ -27,7 +28,7 @@ def alembic_cfg():
 
     cfg = Config()
     cfg.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "migrations"))
-    cfg.set_main_option("sqlalchemy.url", TEST_URL)
+    cfg.set_main_option("sqlalchemy.url", ALEMBIC_URL)
     # Whatever the downgrade test below does, leave the DB at head — the
     # conftest pg_engine fixture and every DB-backed module assume it.
     yield cfg

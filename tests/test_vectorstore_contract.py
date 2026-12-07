@@ -28,6 +28,8 @@ from app.models.document import Document
 from app.models.group import Group, GroupMembership
 from app.models.user import User
 
+from app.services.access import AccessContext as AccessContextFor
+
 BACKENDS = ["pinecone", "pgvector"]
 
 ORG_TEXT = "Contract org chunk: the VPN portal requires MFA."
@@ -157,12 +159,16 @@ def world(db_session):
     the store under test."""
     alice = User(username=f"alice-{uuid4().hex[:8]}", password_hash="x", role="user")
     bob = User(username=f"bob-{uuid4().hex[:8]}", password_hash="x", role="user")
+    admin = User(username=f"admin-{uuid4().hex[:8]}", password_hash="x",
+                 role="admin", is_active=True)
     g1 = Group(name=f"g1-{uuid4().hex[:8]}", kind="department", is_active=True)
     g2 = Group(name=f"g2-{uuid4().hex[:8]}", kind="department", is_active=False)
-    db_session.add_all([alice, bob, g1, g2])
+    db_session.add_all([alice, bob, admin, g1, g2])
     db_session.commit()
     db_session.add_all([
-        GroupMembership(group_id=g1.id, user_id=alice.id, role="member"),
+        # alice EDITS g1 (group writes need the editor role, C1) and merely
+        # belongs to the archived g2 — audiences are role-blind
+        GroupMembership(group_id=g1.id, user_id=alice.id, role="editor"),
         GroupMembership(group_id=g2.id, user_id=alice.id, role="member"),
     ])
     docs = {
@@ -186,11 +192,19 @@ def world(db_session):
     }
     db_session.add_all(docs.values())
     db_session.commit()
-    return {"alice": alice, "bob": bob, "g1": g1, "g2": g2, "docs": docs}
+    return {"alice": alice, "bob": bob, "admin": admin,
+            "g1": g1, "g2": g2, "docs": docs}
 
 
 def _seed(store, world):
-    """One chunk per document via the store under test."""
+    """One chunk per document via the store under test, each written under
+    the actor the RLS write policy expects (P4): org = admin, private =
+    owner, group = that group's editor (or admin for archived groups)."""
+    actors = {
+        "org": world["admin"], "alice_priv": world["alice"],
+        "bob_priv": world["bob"], "g1_doc": world["alice"],
+        "g2_doc": world["admin"],
+    }
     for key, text in [("org", ORG_TEXT), ("alice_priv", ALICE_TEXT),
                       ("bob_priv", BOB_TEXT), ("g1_doc", G1_TEXT),
                       ("g2_doc", G2_TEXT)]:
@@ -200,6 +214,7 @@ def _seed(store, world):
             doc_id=doc.id, scope=doc.scope,
             owner_id=doc.owner_id, source_name=doc.display_name,
             group_id=doc.group_id,
+            context=AccessContextFor(actors[key].id),
         )
 
 
@@ -290,12 +305,14 @@ def test_replace_semantics_fully_replace_the_document(store, world):
         [type("C", (), {"page_content": "old version text", "metadata": {}})()],
         doc_id=doc.id, scope="private", owner_id=world["alice"].id,
         source_name="alice.md", group_id=None,
+        context=AccessContextFor(world["alice"].id),
     )
     store.add_chunks(
         [type("C", (), {"page_content": ALICE_TEXT, "metadata": {}})(),
          type("C", (), {"page_content": "second chunk of the new version", "metadata": {}})()],
         doc_id=doc.id, scope="private", owner_id=world["alice"].id,
         source_name="alice.md", group_id=None,
+        context=AccessContextFor(world["alice"].id),
     )
     from app.services.access import AccessContext
 
@@ -312,8 +329,8 @@ def test_delete_document_is_idempotent(store, world):
 
     doc = world["docs"]["bob_priv"]
     _seed(store, world)
-    store.delete_document(doc.id)
-    store.delete_document(doc.id)  # second call: no-op, never raises
+    store.delete_document(doc.id, context=AccessContextFor(world["bob"].id))
+    store.delete_document(doc.id, context=AccessContextFor(world["bob"].id))  # second call: no-op
     assert str(doc.id) not in _ids(store, "contract", AccessContext(user=world["bob"].id), k=10)
     assert all(
         str(h.metadata["doc_id"]) != str(doc.id)
@@ -334,6 +351,7 @@ def test_k_override_truncates(store, world):
         [type("C", (), {"page_content": f"org chunk {i}", "metadata": {}})() for i in range(3)],
         doc_id=world["docs"]["org"].id, scope="org", owner_id=None,
         source_name="org.md", group_id=None,
+        context=AccessContextFor(world["admin"].id),
     )
     assert len(store.search("org", context=ORG_ONLY, k=2)) == 2
     assert len(store.search("org", context=ORG_ONLY)) <= 4  # settings.top_k
@@ -353,9 +371,16 @@ def test_copy_chunks_copies_without_reembedding(store, backend, world, db_sessio
                       checksum=uuid4().hex, size_bytes=10, status="indexed")
     db_session.add(target)  # the caller creates the documents row (Part B does this with the share flow)
     db_session.commit()
-    copied = store.copy_chunks(src.id, target.id)
+    copied = store.copy_chunks(src.id, target.id,
+                               context=AccessContextFor(world['alice'].id))
     assert copied >= 1
-    assert store.count_chunks(target.id) == store.count_chunks(src.id)
+    # P4: the count is a READ — context-less it would see only org rows
+    # under RLS (0 for both private docs, a vacuous 0 == 0); with alice's
+    # context it is an exact per-document probe again.
+    alice_ctx = AccessContextFor(world["alice"].id)
+    assert store.count_chunks(target.id, context=alice_ctx) == 1
+    assert store.count_chunks(src.id, context=alice_ctx) == \
+        store.count_chunks(target.id, context=alice_ctx)
     seen = store.search("contract", context=AccessContext(user=world["alice"].id), k=10)
     texts = " ".join(h.page_content for h in hits_of(seen, target))
     assert ALICE_TEXT in texts, "the copied chunks must be retrievable under the target document"
@@ -373,13 +398,16 @@ def test_count_chunks_exact_on_pgvector_declared_gap_on_pinecone(store, backend,
     store.add_chunks(
         [type("C", (), {"page_content": f"org chunk {i}", "metadata": {}})() for i in range(3)],
         doc_id=doc.id, scope="org", owner_id=None, source_name="org.md", group_id=None,
+        context=AccessContextFor(world["admin"].id),
     )
+    from app.services.access import ORG_ONLY
+
     if backend == "pgvector":
-        assert store.count_chunks(doc.id) == 3
-        assert store.count_chunks(uuid4()) == 0  # unknown id: zero, never an error
+        assert store.count_chunks(doc.id, context=ORG_ONLY) == 3
+        assert store.count_chunks(uuid4(), context=ORG_ONLY) == 0  # unknown id: zero, never an error
     else:
         with pytest.raises(NotImplementedError, match="count"):
-            store.count_chunks(doc.id)
+            store.count_chunks(doc.id, context=ORG_ONLY)
 
 
 def test_pgvector_metadata_carries_page_and_created_at(store, backend, world):
@@ -394,6 +422,7 @@ def test_pgvector_metadata_carries_page_and_created_at(store, backend, world):
                         "metadata": {"page": 3}})()],
         doc_id=doc.id, scope="org", owner_id=None,
         source_name="org.md", group_id=None,
+        context=AccessContextFor(world["admin"].id),
     )
     hit = store.search("contract", context=AccessContext(user=None), k=4)[0]
     assert hit.metadata["doc_id"] == str(doc.id)
@@ -405,13 +434,14 @@ def test_pgvector_metadata_carries_page_and_created_at(store, backend, world):
 def test_pgvector_refuses_chunks_for_unknown_documents(store, backend, world):
     if backend != "pgvector":
         pytest.skip("the FK lives in Postgres; the in-memory fake enforces no schema")
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import IntegrityError, ProgrammingError
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises((IntegrityError, ProgrammingError)):
         store.add_chunks(
             [type("C", (), {"page_content": "orphan", "metadata": {}})()],
             doc_id=uuid4(), scope="org", owner_id=None,
             source_name="x.md", group_id=None,
+            context=AccessContextFor(world["admin"].id),
         )
 
 
