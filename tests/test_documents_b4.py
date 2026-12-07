@@ -84,9 +84,11 @@ def test_filter_builders():
         def execute(self, *a, **kw):
             return _NoMemberships()
 
-    assert DbAccessResolver(_DB()).filter_for(U()) == {
-        "read_access": {"$in": ["org", "user:01900000-0000-7000-8000-000000000001"]}
-    }
+    # P5.5: the resolver exposes AUDIENCES (the dict rendering is
+    # adapter-owned — pinned in test_retrieval_acl/test_retrieval_seam)
+    assert DbAccessResolver(_DB()).audiences_for(U()) == [
+        "org", "user:01900000-0000-7000-8000-000000000001",
+    ]
     assert ORG_ONLY_FILTER == {"read_access": {"$in": ["org"]}}
 
 
@@ -312,7 +314,8 @@ def test_fake_acl_store_semantics_org_vs_private():
             return _NoMemberships()
 
     resolver = DbAccessResolver(_DB())
-    assert query(resolver.filter_for(type("U", (), {"id": A})())) == [
+    assert query({"read_access": {"$in": resolver.audiences_for(
+        type("U", (), {"id": A})())}}) == [
         "a-private", "org-1"
     ]
     assert query(ORG_ONLY_FILTER) == ["org-1"]

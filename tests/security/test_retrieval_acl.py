@@ -280,12 +280,21 @@ def test_admin_filter_cannot_retrieve_user_private_doc(db_session):
     admin = db_session.execute(
         select(User).where(User.username == "acl-admin")
     ).scalar_one()
-    f = DbAccessResolver(db_session).filter_for(admin)
-    assert f == {"read_access": {"$in": ["org", f"user:{admin.id}"]}}
+    # P5.5: the resolver exposes AUDIENCES; the $in rendering is adapter-
+    # owned — both are pinned (same expected set as the old dict pin)
+    from app.rag import vector_backend
+    from app.services.access import AccessContext
+
+    audiences = DbAccessResolver(db_session).audiences_for(admin)
+    assert audiences == ["org", f"user:{admin.id}"]
+    rendered = vector_backend.PineconeVectorStoreAdapter(
+        session_factory=lambda: _stub_db()).filter_for(
+        AccessContext(user=admin.id))
+    assert rendered == {"read_access": {"$in": ["org", f"user:{admin.id}"]}}
     assert str(admin.id) != "org"
 
     vectors, owner_a = seed_vectors()
-    allowed = set(f["read_access"]["$in"])
+    allowed = set(audiences)
     matched = [vid for vid, v in vectors.items()
                if allowed & set(v["metadata"].get("read_access", []))]
     assert matched == ["o1"], f"admin filter matched A's private chunk: {matched}"
@@ -293,16 +302,15 @@ def test_admin_filter_cannot_retrieve_user_private_doc(db_session):
 
 def test_missing_read_access_fails_closed_for_every_filter():
     vectors, owner_a = seed_vectors()
-    for f in (
-        ORG_ONLY_FILTER,
-        DbAccessResolver(_stub_db()).filter_for(_stub_user(owner_a)),
-        DbAccessResolver(_stub_db()).filter_for(_stub_user(str(uuid4()))),
+    for allowed_tokens in (
+        set(ORG_ONLY_FILTER["read_access"]["$in"]),
+        set(DbAccessResolver(_stub_db()).audiences_for(_stub_user(owner_a))),
+        set(DbAccessResolver(_stub_db()).audiences_for(_stub_user(str(uuid4())))),
     ):
-        allowed = set(f["read_access"]["$in"])
         matched = [vid for vid, v in vectors.items()
-                   if allowed & set(v["metadata"].get("read_access", []))]
+                   if allowed_tokens & set(v["metadata"].get("read_access", []))]
         assert "l1" not in matched, (
-            f"vector with NO read_access matched filter {f} — fail-closed broken"
+            f"vector with NO read_access matched tokens {allowed_tokens} — fail-closed broken"
         )
 
 

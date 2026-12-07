@@ -147,9 +147,28 @@ The two gates (tests/test_retrieval_seam.py):
 GREEN: full suite **496 passed / 3 skipped** compose AND CI-mode (494 +
 2 gates). The A5.1 upload pool probes unchanged and green (same suite).
 
-## P5.5 — declared pin sweep + full green
+## P5.5 — the $in dict is adapter-owned; the resolver exposes audiences only
 
-(to be filled by the P5.5 commit)
+- **Deleted**: `AccessResolver.filter_for` (Protocol) and
+  `DbAccessResolver.filter_for` (impl) — dead after P5.2 (TX1) and P5.1
+  (the adapter's own `filter_for(context)` is the ONLY $in builder).
+  `ORG_ONLY_FILTER` STAYS in app/services/retrieval.py (adapter-internal;
+  dies at P10 with the Pinecone adapter).
+- **New gate (RED while the method existed)**:
+  `test_resolver_has_no_filter_for_the_dict_is_adapter_owned` asserts
+  `not hasattr(DbAccessResolver, "filter_for")` AND
+  `hasattr(PineconeVectorStoreAdapter, "filter_for")` — fail loudly if
+  the dict ever crawls back across the resolver seam.
+- **Pin re-targets (same sets, same strength — declared)**:
+  test_access_resolver audiences pin (dict assertion dropped — the set
+  is pinned in source form), the admin-no-implicit-access test reads
+  audiences directly ("self-join did not widen the NEXT audience"),
+  retrieval_acl's admin pin asserts BOTH the audience list AND the
+  adapter's exact $in rendering, the fail-closed loop iterates token
+  lists, b4's two resolver pins read `audiences_for`.
+
+GREEN: full suite **497 passed / 3 skipped** compose AND CI-mode (496 +
+1 gate); no-root-files.sh PASS.
 
 ## P5.6 — live verification (quota preflight first)
 

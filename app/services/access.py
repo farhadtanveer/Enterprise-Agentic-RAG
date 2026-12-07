@@ -57,11 +57,10 @@ class AccessResolver(Protocol):
 
     def audiences_for(self, user: User) -> list[str]:
         """["org"] + ["group:<id>" for each ACTIVE membership] + ["user:<self>"]
-        — rebuilt from the DB on every call."""
-
-    def filter_for(self, user: User) -> dict:
-        """{"read_access": {"$in": audiences_for(user)}} — the SAME single
-        $in condition as today (Pinecone array-any-match semantics)."""
+        — rebuilt from the DB on every call. The SOURCE OF TRUTH for what
+        an AccessContext resolves to; the $in dict rendering is ADAPTER-
+        owned (PineconeVectorStoreAdapter.filter_for — P5, no dict ever
+        crosses the resolver seam)."""
 
     def can_read(self, user: User, doc: Document) -> bool:
         """Listing/detail checks in Postgres terms (scope, group_id,
@@ -91,9 +90,6 @@ class DbAccessResolver:
             .order_by(GroupMembership.added_at, GroupMembership.group_id)
         ).scalars().all()
         return ["org"] + [f"group:{gid}" for gid in group_ids] + [f"user:{user.id}"]
-
-    def filter_for(self, user: User) -> dict:
-        return {"read_access": {"$in": self.audiences_for(user)}}
 
     def can_read(self, user: User, doc: Document) -> bool:
         if doc.scope == "org":

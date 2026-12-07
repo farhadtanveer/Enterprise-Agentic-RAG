@@ -596,10 +596,16 @@ P5.5, then P5.6.
 |---|---|---|
 | P5.4: two regression pins in tests/test_retrieval_seam.py — a counting session factory over the REAL test engine proves a user-context search opens EXACTLY ONE short session, closed BEFORE the retriever runs, peak 1 concurrent, nothing held after ask() (with a 0.05s slow fake search); ORG_ONLY opens ZERO sessions (D8). DEVIATION DISCLOSED: the task file's RED expectation was invalidated by the merged P5.1+P5.2 step (session-per-search was implemented there) — the gates are regression pins and passed on arrival; recorded in the evidence, nothing weakened. | (this commit) | Full suite **496 passed / 3 skipped** compose AND CI-mode (494 + 2 gates); A5.1 upload pool probes unchanged and green. |
 
+## 2026-12-07 — pgvector P5.5 DONE (the $in dict is adapter-owned)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.5: resolver filter_for DELETED (Protocol + DbAccessResolver — dead after P5.1/P5.2; ORG_ONLY_FILTER stays adapter-internal until P10) + the new seam gate (not hasattr(DbAccessResolver, "filter_for") AND hasattr(PineconeVectorStoreAdapter, "filter_for") — RED while the method existed) + the pin re-targets (access_resolver audiences pins, admin-no-implicit via audiences_for, ACL admin pin asserting audience list AND the adapter's exact $in rendering, fail-closed loop on token lists, b4 resolver pins) — all same-set, same-strength, declared | (this commit) | Full suite **497 passed / 3 skipped** compose AND CI-mode (496 + 1 gate); no-root-files.sh PASS. |
+
 ## EXACT NEXT STEP
 
-**P5.5** — resolver filter_for(user) DELETED (audiences_for stays; adapter
-filter_for owns the $in), access_resolver $in pins → audiences_for +
-adapter pins, retrieval_acl admin/fail-closed pins re-targeted, full
-suite both modes, commit+push+CI, PROGRESS entry. Then P5.6 (quota
-preflight → live b2.sh + g1.sh).
+**P5.6** — Pinecone credentials/quota preflight FIRST (read-only probe);
+if capped → STOP after P5.5 and report. Else live b2.sh AND g1.sh
+(namespace-pinned, rag-v2 exact-id guards, LLM spend disclosed), evidence
+§P5.6 + §CI, final PROGRESS entry, push, CI. Then STOP — P5 complete,
+Farhad reviews the seam before P6.

@@ -80,13 +80,24 @@ def test_audiences_for_zero_one_two_groups(db_session):
 
     g2 = _group(db_session, "aud-g2")
     _membership(db_session, g2, u)
-    # pinned order: org, then groups, then self (A14.8 #1)
+    # pinned order: org, then groups, then self (A14.8 #1). P5: the $in
+    # dict rendering is ADAPTER-owned — its pin lives in
+    # tests/test_retrieval_seam.py / test_retrieval_acl.py (adapter pins).
     assert r.audiences_for(u) == [
         "org", f"group:{g1.id}", f"group:{g2.id}", f"user:{u.id}",
     ]
-    assert r.filter_for(u) == {
-        "read_access": {"$in": ["org", f"group:{g1.id}", f"group:{g2.id}", f"user:{u.id}"]}
-    }
+
+
+def test_resolver_has_no_filter_for_the_dict_is_adapter_owned():
+    """P5.5: the resolver exposes AUDIENCES (the source of truth), never a
+    Pinecone-shaped dict — the ONLY $in builder is
+    PineconeVectorStoreAdapter.filter_for (fail loudly if the dict ever
+    crawls back across the resolver seam)."""
+    from app.rag.vector_backend import PineconeVectorStoreAdapter
+    from app.services.access import DbAccessResolver as R
+
+    assert not hasattr(R, "filter_for")
+    assert hasattr(PineconeVectorStoreAdapter, "filter_for")
 
 
 def test_revoked_membership_applies_on_the_very_next_call(db_session):
@@ -333,14 +344,14 @@ def test_admin_no_implicit_group_access_until_self_join(db_session, isolated_vec
     admin = _user(db_session, "iso-admin", role="admin")
     g = _group(db_session, "iso-admin-g", id=UUID(G1_ID))
     r = DbAccessResolver(db_session)
-    assert r.filter_for(admin)["read_access"]["$in"] == ["org", f"user:{admin.id}"]
-    allowed = set(r.filter_for(admin)["read_access"]["$in"])
+    assert r.audiences_for(admin) == ["org", f"user:{admin.id}"]
+    allowed = set(r.audiences_for(admin))
     matched = {vid for vid, v in isolated_vectors.items()
                if allowed & set(v["metadata"].get("read_access", []))}
     assert matched == {"orgv"}, f"admin implicitly matched group chunks: {matched}"
 
     _membership(db_session, g, admin)  # the self-join
-    allowed = set(r.filter_for(admin)["read_access"]["$in"])
+    allowed = set(r.audiences_for(admin))
     matched = {vid for vid, v in isolated_vectors.items()
                if allowed & set(v["metadata"].get("read_access", []))}
-    assert matched == {"orgv", "g1v"}, "self-join did not widen the NEXT filter"
+    assert matched == {"orgv", "g1v"}, "self-join did not widen the NEXT audience"
