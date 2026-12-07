@@ -608,6 +608,19 @@ P5.5, then P5.6.
 |---|---|---|
 | P5.6 preflight: Pinecone READS RECOVERED (rag-v2=5, legacy=27, multi-user-test=0, total 32 — pristine). b2.sh run 1: 15/58 — script gap (scratch DB lacked CREATE EXTENSION vector → migration 0006 failed at startup; predated pgvector); FIXED in b2.sh + g1.sh (script-side, bash -n clean). b2.sh runs 2+3: **72 PASS / 1 FAIL** — the FAIL is the legacy-chat REAL LLM call: OpenAI 401 `expired_secret_key` (verified via the free /v1/models probe with the same .env key; the key worked 2026-11-16). rag-v2 exact-id guard PASSED both runs. g1.sh NOT RUN (4 real conversations — same blocker). | (this commit) | docs/evidence/pgvector-p5-evidence.md §P5.6 (preflight counts, the script fix, the OpenAI response, the clean F4-style failure). OPERATOR: replace OPENAI_API_KEY in .env, then re-run `bash scripts/verify/b2.sh` + `bash scripts/verify/g1.sh`. Dev note recorded: the operator already executed the P4 upgrade note (rag at 0008, chunks owned by rag_owner, app healthy on the two-role split, /api/health 200). Offline suite fully green (497/3 both modes) — the stop rule's satisfied fallback. |
 
+## 2026-12-07 — pgvector P5 HOTFIX: default session factory yielded sessionmakers (g1.sh live find)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.6 closure context: OPENAI key replaced by the operator — b2.sh **73/0/0** (legacy chat real LLM 200). g1.sh **26/5**: all four authenticated conversations errored (source_used=None) while ORG_ONLY worked. ROOT CAUSE (reproduced in a throwaway): the adapters bound the DEFAULT factory as `get_sessionmaker` — a factory OF session factories — so `self.session_factory()` returned the SESSIONMAKER and every user-context search raised `'sessionmaker' object has no attribute 'execute'` (ORG_ONLY is session-free, hence green). Latent since P3; live only after P5.2 wired authenticated chat through the adapter; offline tests all inject per-call-Session factories, so the default shape was never exercised. FIX: both adapters normalize the default (`get_sessionmaker()`) to the call→Session contract; PgVectorStore's identical latent bug fixed too. Two RED-first gates faking db.py's two-level shape; the three tests that patched get_sessionmaker with the old shape re-shaped to the real contract (declared). | (this commit) | RED 2/2 → GREEN; full suite **499 passed / 3 skipped** compose AND CI-mode; LIVE proof in a disposable container: `filter_for(user)` renders the correct $in on the DEFAULT factory and an end-to-end authenticated chat returns `source_used=private_kb, citations=['note.txt']` (1 LLM call + ~4 embeddings, disclosed; container/scratch DB removed). Evidence: docs/evidence/pgvector-p5-evidence.md §"P5 hotfix". |
+
+## EXACT NEXT STEP (updated)
+
+**Operator: re-run `bash scripts/verify/g1.sh`** — expected PASS / 0 FAIL
+(the four conversations cite; remove-member loses the alpha citation on
+A's next question). With that green, P5 is COMPLETE (P5.6 closed) — STOP
+and report; Farhad reviews the seam before P6 (backfill + golden gate).
+
 ## EXACT NEXT STEP
 
 **Operator: replace the expired OPENAI_API_KEY in .env, then re-run

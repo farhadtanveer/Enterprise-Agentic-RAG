@@ -139,9 +139,11 @@ def test_get_retriever_pgvector_leg(db_session, admin_session, monkeypatch,
     # the store the dispatch builds resolves its sessions through the
     # module-level get_sessionmaker — bind it to the test engine (the H8
     # DATABASE_URL sentinel would fail loudly instead). get_sessionmaker's
-    # contract: calling it yields a SESSION FACTORY — hence the inner call.
+    # REAL shape is a factory OF session factories: calling it yields the
+    # sessionmaker (here: joined_session_factory), calling THAT yields a
+    # Session — the contract the hotfix normalized the adapters to.
     monkeypatch.setattr(vector_backend, "get_sessionmaker",
-                        lambda url=None: joined_session_factory())
+                        lambda url=None: joined_session_factory)
     # stay offline whatever the dispatch does today (RED: it ignores the
     # setting and would hit the Pinecone factory)
     monkeypatch.setattr(vs, "get_vectorstore", lambda: _FakeStore())
@@ -269,13 +271,18 @@ def test_search_session_is_short_lived_and_released(db_session, monkeypatch):
             counts["outstanding"] -= 1
             return self._inner.close()
 
-    def counting_factory(url=None):
+    def counting_sessionmaker():
+        """The sessionmaker shape: each call opens one counted session."""
         counts["opens"] += 1
         counts["outstanding"] += 1
         counts["peak"] = max(counts["peak"], counts["outstanding"])
         return _CountingSession(real_factory())
 
-    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_factory)
+    def counting_get_sessionmaker(url=None):
+        """db.py's shape: the factory-of-factories."""
+        return counting_sessionmaker
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_get_sessionmaker)
 
     alice = uuid4()
     fake = _FakeStore()
@@ -343,11 +350,14 @@ def test_org_only_search_opens_zero_sessions(db_session, monkeypatch):
     real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)
     counts = {"opens": 0}
 
-    def counting_factory(url=None):
+    def counting_sessionmaker():
         counts["opens"] += 1
         return real_factory()
 
-    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_factory)
+    def counting_get_sessionmaker(url=None):
+        return counting_sessionmaker
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_get_sessionmaker)
 
     fake = _FakeStore()
     fake.add_documents(
@@ -376,3 +386,67 @@ def test_org_only_search_opens_zero_sessions(db_session, monkeypatch):
     monkeypatch.setattr(wf, "llm", lambda: FakeLLM())
     wf.ask("q", access_context=ORG_ONLY)
     assert counts["opens"] == 0, "ORG_ONLY must not touch the database"
+
+
+# --- P5 hotfix: the DEFAULT factory must yield Sessions (g1.sh live find) ---
+
+
+class _FakeResult:
+    def scalars(self):
+        return self
+
+    def all(self):
+        return []  # no memberships → audiences = org + user token
+
+
+class _FakeSession:
+    def execute(self, *a, **kw):
+        return _FakeResult()
+
+    def close(self):
+        pass
+
+
+class _FakeSessionmaker:
+    """db.py's REAL shape: get_sessionmaker() → a sessionmaker; calling THAT
+    yields a Session."""
+
+    def __call__(self):
+        return _FakeSession()
+
+
+def _fake_get_sessionmaker(url=None):
+    return _FakeSessionmaker()
+
+
+def test_pinecone_default_factory_yields_sessions_for_user_context(monkeypatch):
+    """HOTFIX (found by the live g1.sh run, 2026-12-07): the adapter's
+    DEFAULT factory is db.py's get_sessionmaker — a factory OF session
+    factories. Binding it raw made `self.session_factory()` return the
+    SESSIONMAKER, so every USER-context search died on
+    `'sessionmaker' object has no attribute 'execute'` (ORG_ONLY never
+    touches a session — why b2.sh's legacy chat stayed green while every
+    authenticated g1.sh query errored with source_used=None). The adapter
+    must normalize the default to the call→Session contract the injected
+    test factories already follow."""
+    from app.rag import vector_backend
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", _fake_get_sessionmaker)
+    adapter = vector_backend.PineconeVectorStoreAdapter()  # the DEFAULT factory
+    uid = uuid4()
+    f = adapter.filter_for(AccessContext(user=uid))
+    assert f == {"read_access": {"$in": ["org", f"user:{uid}"]}}
+
+
+def test_pgvector_default_factory_yields_sessions(monkeypatch):
+    """The same latent shape bug in PgVectorStore's default factory: every
+    operation opens `self.session_factory()` — it must be a Session, not a
+    sessionmaker (contract-tested only with injected factories until now)."""
+    from app.rag import vector_backend
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", _fake_get_sessionmaker)
+    store = vector_backend.PgVectorStore()
+    session = store.session_factory()
+    assert hasattr(session, "execute") and hasattr(session, "close"), (
+        "the default factory must yield a SESSION per call, not a sessionmaker"
+    )

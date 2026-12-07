@@ -275,7 +275,7 @@ def test_full_chat_path_group_isolation(db_session, client, monkeypatch,
     fake = FakeStore(FakeIndex(isolated_vectors))
     monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
     monkeypatch.setattr(vector_backend, "get_sessionmaker",
-                        lambda url=None: joined_session_factory())
+                        lambda url=None: joined_session_factory)
 
     class FakeLLM:
         prompts = []

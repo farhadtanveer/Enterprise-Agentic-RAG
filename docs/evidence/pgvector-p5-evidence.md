@@ -225,6 +225,65 @@ mandated conversations — disclosed per precedent). Offline CI is fully
 green (497 passed / 3 skipped both modes) — the stop rule's satisfied
 fallback.
 
+## P5 hotfix — the DEFAULT session factory yielded sessionmakers, not Sessions (found live by g1.sh, 2026-12-07)
+
+**Symptom (operator's runs after replacing the expired OpenAI key):**
+b2.sh **73 PASS / 0 FAIL** (legacy chat, `ORG_ONLY`, real LLM — retrieval
+itself healthy). g1.sh **26 PASS / 5 FAIL**: ingestion + Pinecone metadata
+checks green (alpha vector `read_access = ['group:<alpha>']` correct), but
+ALL FOUR authenticated conversations returned `source_used=None,
+citations=[]` — the TX2 failure path, i.e. `ask()` RAISED on every
+authenticated send while the session-free legacy path worked.
+
+**Root cause (reproduced inside a throwaway, exact exception):** the
+adapters bound `self.session_factory = session_factory or get_sessionmaker`
+— but `db.py`'s `get_sessionmaker` is a **factory OF session factories**:
+calling it yields the SESSIONMAKER; calling that yields a Session. The
+adapters' contract is "call → Session", so under the DEFAULT factory every
+user-context search died on:
+
+> `AttributeError: 'sessionmaker' object has no attribute 'execute'`
+
+propagating through `retrieve_kb` → `ask()` → conversations' failure TX2.
+`ORG_ONLY` never opens a session, which is why b2.sh stayed green.
+
+**Why every offline test missed it:** no production caller passed a user
+context into the adapter before P5 (TX1 built the filter dict in the
+route); every offline test injects a per-call-Session factory
+(`joined_session_factory`, `lambda: _stub_db()`), so the DEFAULT shape was
+never exercised. The live script caught the class of gap the §P5.4
+disclosure flagged.
+
+**Fix:** both adapters normalize the default at `__init__`:
+`session_factory if session_factory is not None else get_sessionmaker()`
+— binding the SESSIONMAKER so a call yields a Session. `PgVectorStore`
+carried the identical latent bug (production-default shape; tested only
+with injected factories) and is fixed the same way.
+
+**RED→GREEN:** two gates in `tests/test_retrieval_seam.py` faking
+db.py's two-level shape (`_FakeSessionmaker.__call__ → _FakeSession`):
+`test_pinecone_default_factory_yields_sessions_for_user_context`
+(adapter with NO injected factory → `filter_for(user)` renders
+`{'read_access': {'$in': ['org', 'user:<uid>']}}`) and
+`test_pgvector_default_factory_yields_sessions`. RED 2/2 before the fix
+(AttributeError / callable-shape failure), GREEN after; the three
+P5.4/P5.2 tests that patched `get_sessionmaker` with the OLD per-call-
+Session shape were re-shaped to mimic db.py's real factory-of-factories
+(declared; assertions unchanged).
+
+**GREEN:** full suite **499 passed / 3 skipped** compose AND CI-mode
+(497 + 2 gates). **LIVE proof in a disposable container** (scratch DB,
+DEFAULT factory, no injection): the previously-crashing call now renders
+`{'read_access': {'$in': ['org', 'group:<…>', 'user:<…>']}}`; end-to-end
+authenticated chat (CLI ingest-org → login → conversation → message)
+returned **`source_used: private_kb`, `citations: ['note.txt']`** — the
+exact scenario g1.sh exercises. Spend: 1 ingest (~4 embeddings) + 1 real
+LLM call, disclosed; container + scratch DB removed after.
+
+**Operator:** re-run `bash scripts/verify/g1.sh` — expected PASS/0 FAIL
+(the four conversations should now cite; remove-member still loses the
+alpha citation on the next question).
+
 ## §CI
 
 - Merged P5.1+P5.2 (`87fa1cb`): run 47801215379 — success (test/sast/audit).

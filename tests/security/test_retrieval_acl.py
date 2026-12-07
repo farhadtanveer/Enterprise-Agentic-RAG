@@ -155,10 +155,11 @@ def test_user_b_full_chat_path_never_sees_a_private_chunks(
     fake = FakeStore(FakeIndex(vectors))
     monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
     # the adapter the dispatch builds resolves audiences through the
-    # module-level get_sessionmaker — bind it to the test engine (calling
-    # it yields the session factory; calling THAT yields a session)
+    # module-level get_sessionmaker — bind it to the test engine. REAL
+    # shape: calling get_sessionmaker yields the sessionmaker (here:
+    # joined_session_factory); calling THAT yields a session.
     monkeypatch.setattr(vector_backend, "get_sessionmaker",
-                        lambda url=None: joined_session_factory())
+                        lambda url=None: joined_session_factory)
 
     captured = {}
     real_get_retriever = wf.get_retriever  # workflow.py bound its own reference

@@ -100,7 +100,17 @@ class PineconeVectorStoreAdapter:
     tokens via the resolver (ORG_ONLY needs none)."""
 
     def __init__(self, session_factory=None):
-        self.session_factory = session_factory or get_sessionmaker
+        # db.py's get_sessionmaker is a factory OF session factories:
+        # calling it yields the SESSIONMAKER; calling that yields a
+        # Session. Normalize to this adapter's contract (a call → a
+        # Session) so the module default and the injected test factories
+        # (joined_session_factory) behave identically. (P5 hotfix — found
+        # live by g1.sh: the raw binding made every USER-context search
+        # die on 'sessionmaker' has no execute' while ORG_ONLY's
+        # session-free path stayed green.)
+        self.session_factory = (
+            session_factory if session_factory is not None else get_sessionmaker()
+        )
 
     def filter_for(self, context: AccessContext) -> dict:
         """The context rendered as the Pinecone $in dict — the ONLY place
@@ -194,7 +204,11 @@ class PgVectorStore:
     write policy passes NOTHING (fail closed, PART 0 0.2)."""
 
     def __init__(self, session_factory=None, embedder=None):
-        self.session_factory = session_factory or get_sessionmaker
+        # Same normalization as the Pinecone adapter (P5 hotfix): the
+        # default must yield a SESSION per call, not a sessionmaker.
+        self.session_factory = (
+            session_factory if session_factory is not None else get_sessionmaker()
+        )
         self._embedder = embedder
 
     @staticmethod
