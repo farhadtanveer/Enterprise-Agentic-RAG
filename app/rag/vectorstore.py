@@ -241,16 +241,15 @@ def _pinecone_add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | 
 
 
 def add_documents(chunks, *, doc_id: str, scope: str, owner_id: str | None, source_name: str,
-                  group_id: str | None = None, context=None):
+                  group_id: str | None = None, context):
     """Dispatch to the configured backend's add_chunks (P5 seam switch,
     §2.3; the P4 Protocol carries the actor as ``context`` — the Pinecone
     adapter ignores it, pgvector enforces the RLS write policy with it).
     Returns the CHUNK COUNT (the legacy ids-list return was dead — the
     routes report len(chunks)).
 
-    TRANSITIONAL (declared in both commits): ``context`` defaults to None
-    until P5.3 makes every caller name its actor — then the default is
-    removed and the kwarg is required, exactly like the Protocol."""
+    P5.3: the transitional None default is GONE — every caller names its
+    actor (declared)."""
     from app.rag.vector_backend import get_vector_store_backend
 
     backend = get_vector_store_backend()
@@ -273,10 +272,11 @@ def _pinecone_delete_document_vectors(doc_id: str) -> None:
         logger.info("no vectors for doc %s (empty/unknown namespace) — delete is a no-op", doc_id)
 
 
-def delete_document_vectors(doc_id: str, *, context=None) -> None:
+def delete_document_vectors(doc_id: str, *, context) -> None:
     """Dispatch to the configured backend's delete_document (P5 seam
     switch, §2.3; the P4 Protocol carries the actor as ``context``).
-    TRANSITIONAL default None until P5.3 (declared)."""
+    P5.3: the transitional None default is GONE — every caller names its
+    actor (declared)."""
     from app.rag.vector_backend import get_vector_store_backend
 
     backend = get_vector_store_backend()

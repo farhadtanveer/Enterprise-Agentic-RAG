@@ -166,7 +166,7 @@ def test_failed_documents_do_not_consume_doc_count(client, db_session, monkeypat
 
 def test_deleted_documents_free_the_total_quota(client, db_session, monkeypatch):
     monkeypatch.setattr(get_settings(), "user_upload_total_mb", 1)
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i: None)
+    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: None)
     make(db_session, "del-bytes")
     csrf = login(client, "del-bytes")
     first = upload(client, csrf, name="one.txt", content=b"a" * int(0.6 * MB))

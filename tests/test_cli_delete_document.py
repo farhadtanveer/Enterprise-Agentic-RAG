@@ -35,12 +35,13 @@ def cli_env(joined_session_factory, monkeypatch, tmp_path):
 
     monkeypatch.setattr("app.cli._session", joined_session_factory)
     monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path))
-    calls = {"vectors": [], "order": []}
+    calls = {"vectors": [], "order": [], "contexts": []}
 
-    def fake_delete_vectors(doc_id: str) -> None:
+    def fake_delete_vectors(doc_id: str, *, context=None) -> None:
         # called with the LIVE db session of the CLI command
         calls["vectors"].append(doc_id)
         calls["order"].append("vectors")
+        calls["contexts"].append(context)
 
     monkeypatch.setattr("app.rag.vectorstore.delete_document_vectors", fake_delete_vectors)
     return {"tmp_path": tmp_path, "calls": calls, "factory": joined_session_factory}
@@ -74,6 +75,10 @@ def test_delete_document_removes_vectors_then_row_then_file(cli_env, db_session)
 
     # the vector delete ran for EXACTLY this doc id, while the row still existed
     assert cli_env["calls"]["vectors"] == [doc_id]
+    # P5.3: the actorless operator path crosses the seam as ORG_ONLY
+    from app.services.access import ORG_ONLY
+
+    assert cli_env["calls"]["contexts"] == [ORG_ONLY]
 
     db_session.expire_all()  # doc.id is now unusable — use the captured doc_id
     assert _row_count(db_session, doc_id) == 0  # row gone (fresh read)
@@ -87,7 +92,7 @@ def test_delete_document_vectors_are_deleted_BEFORE_the_row(cli_env, db_session,
 
     real_fake = cli_env["calls"]
 
-    def spying_delete(doc_id: str) -> None:
+    def spying_delete(doc_id: str, *, context=None) -> None:
         db_session.expire_all()
         row = db_session.get(Document, doc.id)
         assert row is not None, "row vanished before the vector delete (§A9.1 violation)"
@@ -158,4 +163,20 @@ def test_delete_document_on_a_row_stuck_in_deleting_completes(cli_env, db_sessio
     result = run_cli(doc_id)
     assert result.exit_code == 0, result.output
     db_session.expire_all()
-    assert _row_count(db_session, doc_id) == 0
+
+
+def test_retry_deleting_sweep_names_no_actor_org_only(cli_env, db_session):
+    """P5.3: the documents-retry-deleting sweep is actorless — the context
+    bound into the callable is ORG_ONLY (on pgvector the reconciliation is
+    the P7 ledger; on Pinecone the context is ignored)."""
+    from app.services.access import ORG_ONLY
+
+    doc = _make_doc(db_session, cli_env["tmp_path"])
+    docs_service.begin_delete(db_session, doc)
+    db_session.commit()
+
+    result = CliRunner().invoke(cli, ["documents-retry-deleting"])
+    assert result.exit_code == 0, result.output
+    assert "Completed 1" in result.output
+    assert cli_env["calls"]["contexts"] == [ORG_ONLY]
+    assert _row_count(db_session, str(doc.id)) == 0

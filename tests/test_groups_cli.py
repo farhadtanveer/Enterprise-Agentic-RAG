@@ -166,9 +166,11 @@ def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tm
 
     captured = {}
 
-    def fake_add_documents(chunks, *, doc_id, scope, owner_id, source_name, group_id=None):
+    def fake_add_documents(chunks, *, doc_id, scope, owner_id, source_name,
+                           group_id=None, context=None):
         captured.update(doc_id=doc_id, scope=scope, owner_id=owner_id,
-                        source_name=source_name, group_id=group_id)
+                        source_name=source_name, group_id=group_id,
+                        context=context)
         for c in chunks:
             c.metadata.update(doc_id=str(doc_id), scope=scope,
                               read_access=[f"group:{group_id}"], source=source_name)
@@ -188,6 +190,10 @@ def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tm
     assert str(captured["doc_id"]) == str(doc.id)
     assert doc.scope == "group"
     assert doc.owner_id is None       # C2: group docs are ownerless
+    # P5.3: the operator CLI is actorless — ORG_ONLY crosses the seam
+    from app.services.access import ORG_ONLY
+
+    assert captured["context"] is ORG_ONLY
     assert doc.group_id == g.id
     assert captured["owner_id"] is None
     assert str(captured["group_id"]) == str(g.id)

@@ -33,7 +33,7 @@ from app.main import app as fastapi_app
 from app.models.user import User
 from app.rag import vectorstore as vs
 from app.services import users
-from app.services.access import DbAccessResolver
+from app.services.access import ORG_ONLY, DbAccessResolver
 from app.services.retrieval import ORG_ONLY_FILTER
 
 PEER = ("203.0.113.5", 50000)
@@ -322,7 +322,7 @@ def test_delete_by_doc_id_scope_cannot_touch_other_documents(monkeypatch):
             self.index = index
 
     monkeypatch.setattr(vs, "get_vectorstore", lambda: _Store(index))
-    vs.delete_document_vectors("doc-a")
+    vs.delete_document_vectors("doc-a", context=ORG_ONLY)
 
     assert index.deleted_filters == [{"doc_id": {"$eq": "doc-a"}}]
     assert "a1" not in index.vectors

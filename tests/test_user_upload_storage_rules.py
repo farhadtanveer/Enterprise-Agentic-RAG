@@ -124,7 +124,7 @@ def test_delete_refuses_a_symlinked_storage_path_but_removes_the_row(client, db_
     (the DB is authoritative) and the refusal is logged, never crashed."""
     import app.api.documents as doc_api
 
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i: None)
+    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: None)
     upload_root = tmp_path / "uploads"
     csrf = _user_and_csrf(client, db_session, "sym-del-user")
     r = _upload(client, csrf)
@@ -148,7 +148,7 @@ def test_delete_refuses_a_symlinked_storage_path_but_removes_the_row(client, db_
 def test_delete_refuses_a_symlinked_intermediate_directory(client, db_session, tmp_path, monkeypatch):
     import app.api.documents as doc_api
 
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i: None)
+    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: None)
     upload_root = tmp_path / "uploads"
     csrf = _user_and_csrf(client, db_session, "sym-dir-user")
     r = _upload(client, csrf)

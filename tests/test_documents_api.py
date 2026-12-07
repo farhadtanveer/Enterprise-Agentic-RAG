@@ -130,6 +130,41 @@ def test_anonymous_gets_401_everywhere(client):
     ).status_code == 401
 
 
+def test_upload_names_its_actor_context(client, db_session, _offline_ingest):
+    """P5.3: the ingest dispatch carries the uploader's AccessContext —
+    the actor the (pgvector-era) write policy expects."""
+    from app.services.access import AccessContext
+
+    u = make(db_session, "actor-upload")
+    csrf = login(client, "actor-upload")
+    r = upload(client, csrf, name="actor.txt", content=b"actor body")
+    assert r.status_code == 201, r.text
+    add = _offline_ingest["added"][-1]
+    assert add["context"] == AccessContext(u.id)
+
+
+def test_owner_delete_carries_the_owners_context(client, db_session, monkeypatch):
+    import app.api.documents as doc_api
+    from app.services.access import AccessContext
+
+    captured = {}
+
+    def fake_vectors(doc_id, *, context=None):
+        captured["context"] = context
+
+    monkeypatch.setattr(doc_api, "delete_document_vectors", fake_vectors)
+    u = make(db_session, "del-actor")
+    doc = Document(scope="private", owner_id=u.id, display_name="del2.txt",
+                   storage_path="s/d2", checksum="5" * 64, size_bytes=1,
+                   status="indexed")
+    db_session.add(doc)
+    db_session.commit()
+    csrf = login(client, "del-actor")
+    r = client.delete(f"/api/documents/{doc.id}", headers={"X-CSRF-Token": csrf})
+    assert r.status_code == 200, r.text
+    assert captured["context"] == AccessContext(u.id)
+
+
 def test_private_upload_by_any_user(client, db_session, _offline_ingest):
     u = make(db_session, "docup-user")
     csrf = login(client, "docup-user")
@@ -324,7 +359,7 @@ def test_patch_org_doc_admin_only(client, db_session):
 def test_delete_owner_flow_vectors_first(client, db_session, monkeypatch):
     import app.api.documents as doc_api
 
-    def fake_vectors(doc_id):
+    def fake_vectors(doc_id, *, context=None):
         row = _doc_row(db_session, doc_id)
         assert row is not None, "row vanished before the vector delete (§A9.1)"
         assert row.status == "deleting"
@@ -348,7 +383,7 @@ def test_delete_authz_matrix(client, db_session, monkeypatch):
     import app.api.documents as doc_api
 
     deleted = []
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i: deleted.append(i))
+    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: deleted.append(i))
 
     owner = make(db_session, "dm-owner")
     member = make(db_session, "dm-member")

@@ -367,6 +367,33 @@ def test_legacy_ingest_creates_org_document(client, db_session, monkeypatch, tmp
     assert ev.outcome == "ok" and ev.details["scope"] == "org"
 
 
+def test_legacy_ingest_names_no_actor_org_only(client, db_session, monkeypatch, tmp_path):
+    """P5.3: the legacy ingest is actorless — ORG_ONLY crosses the seam
+    (the pgvector-era reconciliation is the P7 ledger; legacy dies at B9)."""
+    from app.services.access import ORG_ONLY
+
+    monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
+    uploads = tmp_path / "uploads"
+    monkeypatch.setattr(legacy_routes.settings, "upload_dir", str(uploads))
+    captured = {}
+
+    class C:
+        def __init__(self, content="c"):
+            self.page_content = content
+            self.metadata = {"start_index": "0"}
+
+    def fake_add(chunks, **kwargs):
+        captured.update(kwargs)
+        return ["id1"]
+
+    monkeypatch.setattr(legacy_routes, "load_file", lambda p: [C()])
+    monkeypatch.setattr(legacy_routes, "chunk_documents", lambda loaded: [C()])
+    monkeypatch.setattr(legacy_routes, "add_documents", fake_add)
+    r = _ingest(client, tmp_path)
+    assert r.status_code == 200, r.text
+    assert captured["context"] is ORG_ONLY
+
+
 def test_legacy_ingest_rejects_oversize_early_and_mid_stream(client, db_session, monkeypatch, tmp_path):
     monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
     uploads = tmp_path / "uploads"

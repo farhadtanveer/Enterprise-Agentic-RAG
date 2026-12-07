@@ -359,10 +359,14 @@ def test_admin_can_delete_any_document_and_purge_private(client, db_session, tmp
     org_id = _ingest_org_doc(db_session, tmp_path, monkeypatch)
 
     deleted_vectors = []
+    deleted_contexts = []
     import app.api.admin as admin_module
 
+    # P5.3: the fake records the CONTEXT each vector delete carries
     monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id: deleted_vectors.append(doc_id))
+                        lambda doc_id, *, context=None: (
+                            deleted_vectors.append(doc_id),
+                            deleted_contexts.append(context)))
 
     csrf = login(client, "purge-admin")
 
@@ -401,6 +405,10 @@ def test_admin_can_delete_any_document_and_purge_private(client, db_session, tmp
     # purged private docs (2)
     assert len(deleted_vectors) == 3
     assert set(deleted_vectors) == {org_id, *[str(d) for d in priv_ids]}
+    # P5.3: every vector delete named the ACTING admin
+    from app.services.access import AccessContext
+
+    assert deleted_contexts == [AccessContext(uid(db_session, "purge-admin"))] * 3
     left = db_session.execute(
         select(func.count()).select_from(Document).where(Document.scope == "private")
     ).scalar_one()
@@ -424,10 +432,13 @@ def test_delete_user_cascades_privates_but_spares_org_docs(client, db_session, t
     db_session.commit()
     org_id = _ingest_org_doc(db_session, tmp_path, monkeypatch, "survivor.txt")
     deleted_vectors = []
+    deleted_contexts = []
     import app.api.admin as admin_module
 
     monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id: deleted_vectors.append(doc_id))
+                        lambda doc_id, *, context=None: (
+                            deleted_vectors.append(doc_id),
+                            deleted_contexts.append(context)))
 
     priv_id = __import__("uuid").uuid4()
     db_session.execute(
@@ -447,6 +458,10 @@ def test_delete_user_cascades_privates_but_spares_org_docs(client, db_session, t
     assert r.status_code == 200, r.text
     assert r.json()["private_documents"] == 1
     assert deleted_vectors == [str(priv_id)]
+    # P5.3: the acting admin's context crossed the seam
+    from app.services.access import AccessContext
+
+    assert deleted_contexts == [AccessContext(uid(db_session, "cascader-admin"))]
     assert db_session.execute(
         select(func.count()).select_from(Document).where(Document.id == priv_id)
     ).scalar_one() == 0  # private row cascaded
@@ -475,15 +490,31 @@ def test_delete_me_self_service(client, db_session, tmp_path, monkeypatch):
     r = client.delete("/api/me", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 422
 
-    deleted_vectors = []
-    import app.api.admin as admin_module
+    # P5.3: the purge carries the USER'S OWN context — patch the seam
+    # module path (auth.py imports inside the function, so the earlier
+    # admin_module patch here never intercepted this route)
+    captured = {}
+    from app.services.access import AccessContext
 
-    monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id: deleted_vectors.append(doc_id))
+    def fake_vectors(doc_id, *, context=None):
+        captured["doc_id"] = doc_id
+        captured["context"] = context
+
+    monkeypatch.setattr("app.rag.vectorstore.delete_document_vectors", fake_vectors)
+    me_id = uid(db_session, "self-nuker")
+    db_session.execute(
+        Document.__table__.insert().values(
+            scope="private", owner_id=me_id,
+            display_name="mine.txt", storage_path="", checksum="mine",
+            size_bytes=5, status="indexed",
+        )
+    )
+    db_session.commit()
     r = client.delete(
         "/api/me?confirm=true", headers={"X-CSRF-Token": csrf}
     )
     assert r.status_code == 200
+    assert captured["context"] == AccessContext(me_id)
     # login is gone
     r = client.post(
         "/api/auth/login", json={"username": "self-nuker", "password": PASSWORD}
@@ -494,6 +525,41 @@ def test_delete_me_self_service(client, db_session, tmp_path, monkeypatch):
         select(AuditEvent).where(AuditEvent.event_type == "user_deleted")
     ).scalar_one()
     assert ev.details["self"] is True
+
+
+def test_admin_org_upload_names_the_admin_context(client, db_session, tmp_path,
+                                                  monkeypatch):
+    """P5.3: POST /api/admin/documents names the acting admin."""
+    import io
+
+    import app.api.admin as admin_module
+    from app.services.access import AccessContext
+
+    make(db_session, "upload-admin", role="admin")
+    db_session.commit()
+    monkeypatch.setattr(admin_module.settings, "upload_dir", str(tmp_path))
+    captured = {}
+
+    class C:
+        def __init__(self):
+            self.page_content = "org chunk"
+            self.metadata = {"start_index": "0"}
+
+    def fake_add(chunks, **kwargs):
+        captured.update(kwargs)
+        return ["id1"]
+
+    monkeypatch.setattr(admin_module, "load_file", lambda p: [C()])
+    monkeypatch.setattr(admin_module, "chunk_documents", lambda loaded: [C()])
+    monkeypatch.setattr(admin_module, "add_documents", fake_add)
+    csrf = login(client, "upload-admin")
+    r = client.post(
+        "/api/admin/documents",
+        files={"file": ("org-note.txt", io.BytesIO(b"org content"), "text/plain")},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert r.status_code in (200, 201), r.text
+    assert captured["context"] == AccessContext(uid(db_session, "upload-admin"))
 
 
 def test_audit_events_carry_no_content(client, db_session):

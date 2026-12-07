@@ -36,6 +36,7 @@ from app.services import documents as documents_service
 from app.services import groups as groups_service
 from app.services import sessions as sessions_service
 from app.services import users as users_service
+from app.services.access import AccessContext
 from app.services.audit_events import record_event
 from app.services.ingestion import (
     ContentRejected,
@@ -241,7 +242,7 @@ def delete_user(
     # private document rows. Org documents are ownerless (C2) and survive.
     docs = documents_service.private_documents_of(db, u.id)
     for d in docs:
-        delete_document_vectors(str(d.id))
+        delete_document_vectors(str(d.id), context=AccessContext(admin.id))
         documents_service.remove_stored_file(d.storage_path)
     db.execute(sa_delete(User).where(User.id == u.id))
     record_event(
@@ -267,7 +268,7 @@ def purge_private_documents(
     u = _get_user_or_404(db, user_id)
     docs = documents_service.private_documents_of(db, u.id)
     for d in docs:
-        delete_document_vectors(str(d.id))
+        delete_document_vectors(str(d.id), context=AccessContext(admin.id))
         documents_service.remove_stored_file(d.storage_path)
         db.delete(d)
     record_event(
@@ -485,7 +486,7 @@ async def upload_org_document(
             raise HTTPException(status_code=422, detail="File could not be parsed") from None
         try:
             add_documents(chunks, doc_id=doc.id, scope="org", owner_id=None,
-                          source_name=display_name)
+                          source_name=display_name, context=AccessContext(admin.id))
         except Exception as exc:
             documents_service.mark_failed(db, doc, "ingest_failed")
             record_event(
@@ -528,7 +529,7 @@ def delete_document(
         raise HTTPException(status_code=404, detail="Not found")
     documents_service.begin_delete(db, doc)
     db.commit()
-    delete_document_vectors(str(doc.id))  # idempotent, outside TX
+    delete_document_vectors(str(doc.id), context=AccessContext(admin.id))  # idempotent, outside TX
     documents_service.complete_delete(db, doc.id, actor_user_id=admin.id)
     db.commit()
     _no_store(response)

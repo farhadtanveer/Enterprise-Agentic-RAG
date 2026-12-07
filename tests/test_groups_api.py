@@ -354,7 +354,7 @@ def test_user_delete_leaves_group_documents_intact_uploaded_by_nulls(client, db_
     import app.api.admin as admin_module
 
     monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id: deleted_vectors.append(doc_id))
+                        lambda doc_id, **kw: deleted_vectors.append(doc_id))
     acsrf = login(client, make(db_session, "c2-admin", role="admin").username)
     victim = make(db_session, "c2-victim")
     client.post("/api/admin/groups", json={"name": "c2-g"}, headers={"X-CSRF-Token": acsrf})

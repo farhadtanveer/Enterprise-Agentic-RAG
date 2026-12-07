@@ -11,10 +11,12 @@ an audit event. There is no default password anywhere (§A5).
 from pathlib import Path
 
 import click
+import functools
 
 from app.core.config import get_settings
 from app.core.db import get_sessionmaker
 from app.services import users
+from app.services.access import ORG_ONLY
 from app.services.audit_events import record_event
 from app.services.passwords import validate_password
 
@@ -152,8 +154,11 @@ def _ingest_one(db, *, path: Path, scope: str, owner_id, source_label: str,
     doc.checksum = checksum
     db.flush()
     chunks = chunk_documents(load_file(dest))
+    # P5.3: operator CLIs are actorless — ORG_ONLY (the P7 ledger owns the
+    # pgvector-era reconciliation; Pinecone ignores the context)
     add_documents(chunks, doc_id=doc.id, scope=scope, owner_id=owner_id,
-                  source_name=display_name, group_id=group_id)
+                  source_name=display_name, group_id=group_id,
+                  context=ORG_ONLY)
     docs_service.attach_ingest_result(db, doc, len(chunks))
     record_event(
         db, "document_uploaded", object_type="document", object_id=doc.id,
@@ -299,7 +304,8 @@ def documents_retry_deleting() -> None:
 
     db = _session()
     try:
-        completed = docs_service.retry_stuck_deletes(db, delete_document_vectors)
+        completed = docs_service.retry_stuck_deletes(
+            db, functools.partial(delete_document_vectors, context=ORG_ONLY))
         click.echo(f"Completed {completed} stuck deletion(s).")
     finally:
         db.close()
@@ -346,7 +352,7 @@ def delete_document(document_id: str) -> None:
             return
         docs_service.begin_delete(db, doc)
         db.commit()  # TX1: visible 'deleting' before any vector work
-        delete_document_vectors(str(doc.id))  # idempotent, outside TX
+        delete_document_vectors(str(doc.id), context=ORG_ONLY)  # idempotent, outside TX
         docs_service.complete_delete(db, doc.id, actor_user_id=None)
         db.commit()  # TX2: row + audit + stored file
         click.echo(f"Deleted document {doc_uuid} (vectors, row, stored file).")

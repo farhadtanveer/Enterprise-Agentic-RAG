@@ -574,3 +574,18 @@ removed — declared), C6/A9.1 ordering pins unchanged green, full suite
 both modes, commit+push+CI, PROGRESS entry. Then P5.4 (pool discipline),
 P5.5 (resolver filter_for deletion + $in-pin rewrites), P5.6 (Pinecone
 quota preflight → live b2.sh + g1.sh).
+
+## 2026-12-07 — pgvector P5.3 DONE (every add/delete caller names its actor)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P5.3: the 10-site context wiring (user routes → owner context; admin routes → acting-admin context; /api/me → the user's own; CLI ingest/delete/sweep + legacy ingest → ORG_ONLY with the functools.partial binding into retry_stuck_deletes; service signature unchanged) + the TRANSITIONAL context=None default REMOVED (add/delete now REQUIRED keyword — declared) + 5 new actor pins (upload/delete contexts, admin upload, CLI sweep ORG_ONLY, legacy ingest ORG_ONLY) + the me-delete pin's dead admin_module patch replaced by the seam module path (declared) | (this commit) | RED first: **10/10 actor pins failed** against the unwired callers (KeyError/None/missing-context — recorded per test in evidence). GREEN: full suite **494 passed / 3 skipped** compose AND CI-mode (489 + 5); C6 call-order and §A9.1 row-in-'deleting' pins untouched and green; no-root-files.sh PASS. The P7 ledger (actorless/admin-delete-any on pgvector) unchanged and recorded in the task file. |
+
+## EXACT NEXT STEP
+
+**P5.4** — pool discipline extended to the search path: counting
+session_factory in the adapter (RED: sessions_opened must be 1 per
+user-context search, closed before the retriever returns, checkedout()==0
+after ask() incl. a slow fake search; ORG_ONLY opens zero), A5.1 probes
+unchanged, full suite both modes, commit+push+CI, PROGRESS entry. Then
+P5.5, then P5.6.

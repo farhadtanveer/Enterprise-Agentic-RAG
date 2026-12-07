@@ -177,7 +177,8 @@ async def ingest(
             ) from None
         try:
             ids = add_documents(
-                chunks, doc_id=doc.id, scope="org", owner_id=None, source_name=display_name
+                chunks, doc_id=doc.id, scope="org", owner_id=None,
+                source_name=display_name, context=ORG_ONLY,
             )
         except Exception as exc:
             documents_service.mark_failed(db, doc, "ingest_failed")

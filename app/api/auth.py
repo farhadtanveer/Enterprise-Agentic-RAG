@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.core.db import get_db
 from app.models.user import User
 from app.services import login_throttle, passwords, sessions, users
+from app.services.access import AccessContext
 from app.services.audit_events import record_event
 from app.services.ratelimit import SlidingWindowLimiter
 
@@ -223,7 +224,7 @@ def delete_me(
         raise HTTPException(status_code=409, detail={"code": "last_admin"})
     docs = documents_service.private_documents_of(db, user.id)
     for d in docs:
-        delete_document_vectors(str(d.id))
+        delete_document_vectors(str(d.id), context=AccessContext(user.id))
         documents_service.remove_stored_file(d.storage_path)
     user_id = user.id
     sessions.revoke_session(db, request.state.session_row)

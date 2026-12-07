@@ -84,7 +84,45 @@ suite, CI) always loads it — the full suite runs these files green.
 
 ## P5.3 — every add/delete caller names its actor
 
-(to be filled by the P5.3 commit)
+### RED (executed, before the wiring)
+
+10/10 actor pins failed against the unwired callers:
+`test_upload_names_its_actor_context` (KeyError — no context kwarg),
+`test_owner_delete_carries_the_owners_context` (None), the three admin
+route pins (delete-any + purge + user-delete cascade: context None), the
+rewritten `test_delete_me_self_service` (context None + the dead
+admin_module patch replaced by the seam module path), the NEW
+`test_admin_org_upload_names_the_admin_context`,
+`test_delete_document_removes_vectors_then_row_then_file` (context None),
+the NEW sweep pin `test_retry_deleting_sweep_names_no_actor_org_only`,
+`test_cli_ingest_group_creates_ownerless_group_doc` (context missing),
+`test_legacy_ingest_names_no_actor_org_only` (context missing).
+
+### The wiring (the task file's 10-site table)
+
+| Call site | Context |
+|---|---|
+| documents.py user ingest + owner delete | `AccessContext(user.id)` |
+| admin.py org upload, delete-any, purge-private + user-delete purge loops | `AccessContext(admin.id)` |
+| auth.py DELETE /api/me purge | `AccessContext(user.id)` |
+| cli.py ingest CLIs, delete-document CLI, documents-retry-deleting sweep (functools.partial binding into `retry_stuck_deletes` — the service signature unchanged) | `ORG_ONLY` (actorless; P7 ledger) |
+| routes.py legacy ingest | `ORG_ONLY` (P7 ledger; dies at B9) |
+
+`vectorstore.add_documents` / `delete_document_vectors`: the TRANSITIONAL
+`context=None` default is GONE — required keyword (declared in the P5.1+
+P5.2 commit; done here). Direct-call test pins follow their subjects:
+`test_retrieval_acl.py::test_delete_by_doc_id_...` passes `context=ORG_ONLY`
+mechanically. Old single-arg store fakes widened (`**kw` / `*, context`)
+in quota/storage/groups/api tests — mechanical, assertions unchanged.
+
+### GREEN
+
+| Check | Command | Expected | Actual | Verdict |
+|---|---|---|---|---|
+| Full suite, compose mode | `docker compose --profile test run --rm test` | 494 | **494 passed / 3 skipped** (154.14s; 489 + 5 actor pins) | PASS |
+| Full suite, CI-mode | `docker compose --profile test run --rm -e ENABLE_WEB_FALLBACK=false test` | 494 | **494 passed / 3 skipped** (155.39s) | PASS |
+| C6 ordering + §A9.1 H10 pins unchanged | suite | green | green (fake-store call-order + row-in-'deleting' pins untouched and passing) | PASS |
+| Root-owned files | `bash scripts/verify/no-root-files.sh` | PASS | PASS (uploads/ INFO 800 unchanged) | PASS |
 
 ## P5.4 — pool discipline extended to search
 

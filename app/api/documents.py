@@ -37,7 +37,7 @@ from app.models.group import Group, GroupMembership
 from app.models.user import User
 from app.rag.vectorstore import add_documents, delete_document_vectors
 from app.services import documents as documents_service
-from app.services.access import DbAccessResolver
+from app.services.access import AccessContext, DbAccessResolver
 from app.services.audit_events import record_event
 from app.services.ingestion import (
     ContentRejected,
@@ -286,7 +286,8 @@ async def upload_document(
             raise HTTPException(status_code=422, detail="File could not be parsed") from None
         try:
             add_documents(chunks, doc_id=doc.id, scope=scope, owner_id=str(owner_id) if owner_id else None,
-                          source_name=display_name, group_id=str(group_uuid) if group_uuid else None)
+                          source_name=display_name, group_id=str(group_uuid) if group_uuid else None,
+                          context=AccessContext(user.id))
         except Exception as exc:
             documents_service.mark_failed(db, doc, "ingest_failed")
             record_event(
@@ -382,7 +383,7 @@ def delete_document(
             raise HTTPException(status_code=403, detail="Forbidden")
     documents_service.begin_delete(db, doc)
     db.commit()
-    delete_document_vectors(str(doc.id))  # idempotent, outside TX
+    delete_document_vectors(str(doc.id), context=AccessContext(user.id))  # idempotent, outside TX
     documents_service.complete_delete(db, doc.id, actor_user_id=user.id)
     db.commit()
     _no_store(response)
