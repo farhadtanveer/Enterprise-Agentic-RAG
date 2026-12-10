@@ -193,7 +193,12 @@ test. Full report: docs/review/pgvector-p7-mutation-report.md.
 - The 800 root-owned uploads/ entries + the two dead rows: untouched
   during P7 (Farhad's decision 2 — separate operator session).
 
-## CI record
+## CI record (GitHub Actions, backend/multi-user — test/sast/audit success each)
 
-(§CI filled after the P7.5/P7.6 push — run ids recorded below on
-confirmation.)
+| Commit | Run | Result |
+|---|---|---|
+| `0250f75` (P7.1 the flip) | 48523217974 | success |
+| `5ce0be8` (P7.2 the collapse + 0009) | 48529444763 | success |
+| `cff06d8` (P7.3 actor reconciliation) | 48536806995 | success |
+| `d4969d0` (P7.4 scripts + live-found fixes) | 48567160666 | success |
+| `bc071e2` (P7.5 mutation pass + P7.6 evidence) | 48568610925 | success (test/sast/audit verified per-job) |
