@@ -10,15 +10,15 @@
 # data/audit.db is preserved — its row count is recorded before and after
 # and must be IDENTICAL (C8: never delete; report only).
 #
-# Pinecone (A5.4): ALL app-side writes go to a UNIQUE PER-RUN NAMESPACE
-# (multi-user-test-<stamp>-<rand>, PINECONE_NAMESPACE on the throwaway
-# container). It starts EMPTY and only this run writes to it, so the
-# cleanup trap deletes it WHOLE (delete_all, guarded to the multi-user-
-# test-* prefix) — a killed run can no longer poison a shared namespace
-# (the 55,598-vector lesson). rag-v2 and enterprise-agentic-rag are never
-# written.
+# P7.4 (pgvector default): the scratch DB gets the CI-parity two-role
+# bootstrap and the container runs as rag_app — RLS applies exactly as
+# production. There is NO Pinecone write path in the product anymore; the
+# rag-v2/legacy-namespace exact-id guards moved to the P7.4 BATCH level
+# (read-only probes before/after the run batch, in the evidence). The
+# scratch DB is still created AND dropped by this script (DECISION 1
+# posture retained).
 #
-# Re-run:  bash scripts/verify/b5.sh   (needs OPENAI + PINECONE keys in .env)
+# Re-run:  bash scripts/verify/b5.sh   (needs the OPENAI key in .env)
 # =============================================================================
 set -u
 cd "$(dirname "$0")/../.."
@@ -38,11 +38,6 @@ NET=enterprise-agentic-rag_default
 DB=enterprise-agentic-rag-db-1
 APP=rag-verify-b5
 DBV=rag_verify_b5
-NS="multi-user-test-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
-case "$NS" in
-  multi-user-test-*) ;;   # per-run namespace: cleanup may delete it whole
-  *) echo "REFUSING: bad namespace '$NS'" >&2; exit 1 ;;
-esac
 PORT=8086
 BASE=http://127.0.0.1:$PORT
 TMP=$(mktemp -d)
@@ -64,6 +59,24 @@ ckn() { local d="$1" n="$2" h="$3"
   else echo "PASS  $d  (absent: $n)"; PASS=$((PASS+1)); fi; }
 note() { echo "---- $*"; }
 psql() { dc exec $DB psql -U rag -d $DBV -Atc "$1"; }
+# P7.4: the product default is pgvector — the scratch DB gets the CI-parity
+# two-role split and the app containers run as rag_app (RLS exactly as
+# production). env_val applies COMPOSE dotenv semantics (strip one pair of
+# surrounding quotes + CR) — raw sed passes quotes through and poisoned the
+# golden wrapper's OpenAI key (401) on its first runs.
+env_val() {
+  local v
+  v=$(sed -n "s/^$1=//p" .env | head -n 1) || return 1
+  v="${v%$''}"
+  case "$v" in
+    "*") v="${v#\"}"; v="${v%\"}" ;;
+    '*'*) v="${v#'}"; v="${v%'}" ;;
+  esac
+  printf '%s' "$v"
+}
+OWNER_PW=$(env_val RAG_OWNER_PASSWORD)
+APP_PW=$(env_val RAG_APP_PASSWORD)
+[ -n "$OWNER_PW" ] && [ -n "$APP_PW" ] || { echo "REFUSING: RAG_OWNER_PASSWORD/RAG_APP_PASSWORD missing in .env (the P4 two-role split)" >&2; exit 1; }
 audit_rows() { dc exec -i $APP python -c "
 import sqlite3, os
 p = '/app/data/audit.db'
@@ -73,16 +86,9 @@ print(sqlite3.connect(p).execute('select count(*) from query_audit').fetchone()[
 DOCID=""
 
 cleanup() {
-  # A5.4: the per-run namespace was created EMPTY for this run and only
-  # this run wrote to it — delete it WHOLE (guarded to multi-user-test-*).
-  # No namespace-wide listing (the 55,598-vector lesson).
-  if [[ "$NS" == multi-user-test-* ]]; then
-    dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-ensure_index().delete(delete_all=True, namespace='$NS')
-print('cleanup: per-run namespace cleared')
-" 2>/dev/null
-  fi
+  # P7.4: the per-run Pinecone namespace trap is GONE — the product on the
+  # pgvector default has no Pinecone write path; the scratch DB drop below
+  # is the only cleanup the run needs (DECISION 1 posture).
   docker rm -f $APP >/dev/null 2>&1
   dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
   rm -rf "$TMP"
@@ -93,8 +99,8 @@ echo "=============================================================="
 echo "B5 LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — disposable db $DBV"
 echo "=============================================================="
 
-if ! grep -q '^PINECONE_API_KEY=..*' .env; then
-  echo "SKIP ALL: PINECONE_API_KEY is empty in .env — the legacy-chat e2e check needs it."
+if ! grep -q '^OPENAI_API_KEY=..*' .env; then
+  echo "SKIP ALL: OPENAI_API_KEY is empty in .env — the legacy-chat e2e check needs it."
   exit 0
 fi
 
@@ -102,13 +108,20 @@ fi
 docker rm -f $APP >/dev/null 2>&1
 dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
 dc exec $DB createdb -U rag $DBV >/dev/null
+# P7.4: pgvector + the CI-parity two-role bootstrap in EVERY scratch DB
+dc exec $DB psql -U rag -d $DBV -c 'CREATE EXTENSION IF NOT EXISTS vector;' >/dev/null
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  -v owner_pw="$OWNER_PW" -v app_pw="$APP_PW" \
+  < scripts/sql/bootstrap-existing.sql >/dev/null || { echo "REFUSING: bootstrap-existing.sql failed" >&2; exit 1; }
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  < scripts/sql/rls-bootstrap.sql >/dev/null || { echo "REFUSING: rls-bootstrap.sql failed" >&2; exit 1; }
 REPO_WIN=$(cygpath -w "$PWD")
 dc run -d --name $APP --network $NET -p 127.0.0.1:$PORT:8080 \
   -v "${REPO_WIN}:/app" \
-  -e DATABASE_URL="postgresql+psycopg://rag:rag@db:5432/$DBV" \
+  -e DATABASE_URL="postgresql+psycopg://rag_app:$APP_PW@db:5432/$DBV" \
+  -e ALEMBIC_DATABASE_URL="postgresql+psycopg://rag_owner:$OWNER_PW@db:5432/$DBV" \
   -e RUN_MIGRATIONS_ON_STARTUP=true -e COOKIE_SECURE=false -e APP_ENV=development \
   -e ADMIN_API_KEY=verify-admin-key -e LOGIN_RATE_LIMIT_PER_MINUTE=1000 \
-  -e PINECONE_NAMESPACE=$NS -e ENABLE_WEB_FALLBACK=false \
   enterprise-agentic-rag-app:latest \
   uvicorn app.main:app --host 0.0.0.0 --port 8080 >/dev/null
 for i in $(seq 1 60); do
@@ -116,18 +129,8 @@ for i in $(seq 1 60); do
 done
 ck "disposable app healthy" "200" "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/health)"
 
-# --- H9 baseline: rag-v2 by exact ids (compared again at the end) --------------
-ragv2_ids() { dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = []
-for page in idx.list(namespace='rag-v2', limit=100):
-    ids.extend([v if isinstance(v, str) else v.id
-                for v in (page if isinstance(page, list) else page.vectors)])
-print(' '.join(sorted(ids)) if ids else '(empty)')
-" 2>/dev/null; }
-RAGV2_BEFORE=$(ragv2_ids)
-echo "      rag-v2 baseline (ids): $RAGV2_BEFORE"
+# H9 (P7.4): the rag-v2 exact-id guard is a BATCH-level read-only probe
+# (before/after the whole P7.4 run batch — docs/evidence/pgvector-p7-evidence.md).
 
 # ===== 1. the legacy writer module is gone =====================================
 note "CHECK 1: legacy writer removed"
@@ -170,7 +173,7 @@ ROWS_AFTER=$(audit_rows)
 ck "data/audit.db row count UNCHANGED after chat" "$ROWS_BEFORE" "$ROWS_AFTER"
 
 # ===== 4. legacy ingest writes no audit text ===================================
-note "CHECK 4: legacy ingest leaves no audit db write (test namespace only)"
+note "CHECK 4: legacy ingest leaves no audit db write (pgvector; designated-admin actor)"
 printf 'B5 verifier note about VPN portals.\n' > "$TMP/note.txt"
 NOTEW=$(cygpath -w "$TMP/note.txt")
 ING_RAW=$(curl -s --max-time 120 -w '\n%{http_code}' -X POST $BASE/api/ingest \
@@ -187,14 +190,13 @@ ck "ingest returned document_id (attributable artifacts)" "uuid" \
 ROWS_FINAL=$(audit_rows)
 ck "data/audit.db row count STILL unchanged after ingest" "$ROWS_BEFORE" "$ROWS_FINAL"
 
-# ===== H9: rag-v2 untouched, by exact ids =======================================
-note "CHECK H9: rag-v2 unchanged (before == after, exact ids)"
-RAGV2_AFTER=$(ragv2_ids)
-ck "rag-v2 ids unchanged across the whole run" "$RAGV2_BEFORE" "$RAGV2_AFTER"
-
 echo "=============================================================="
+if [ "$FAIL" -gt 0 ]; then
+  echo "--- app log (ASGI exception frames, for diagnosis) ---"
+  docker logs $APP 2>&1 | awk '/Exception in ASGI|legacy ingest failed/{f=1} f' | grep -E 'File "/app|Error|failed' | head -12
+fi
 echo "RESULT: PASS=$PASS FAIL=$FAIL SKIP=$SKIPPED  ($(date -u '+%Y-%m-%d %H:%M:%SZ'))"
 echo "NOTE: host data/audit.db preserved ($ROWS_FINAL rows) — report, never delete."
-echo "NOTE: Pinecone writes were confined to the per-run namespace $NS; the trap deleted it whole (A5.4)."
+echo "NOTE: ZERO Pinecone writes (the pgvector default has no Pinecone write path; P7.4)."
 echo "=============================================================="
 [ "$FAIL" -eq 0 ]

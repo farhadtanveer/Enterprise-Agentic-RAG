@@ -186,7 +186,13 @@ async def ingest(
     doc.storage_path = str(dest)
     doc.size_bytes = size
     doc.checksum = checksum
-    db.flush()
+    # A5.1's TX1/TX2 shape (the P7.4 live find): the chunk write below runs
+    # in the STORE'S OWN session/connection, and the RLS chunk policy JOINs
+    # `documents` — an UNCOMMITTED row is invisible to it, so the write
+    # would be denied. TX1 makes the pending row durable first (the same
+    # shape the modern upload route has always had); the failure paths
+    # below commit their 'failed' transitions (S2 semantics unchanged).
+    db.commit()
     # S2: content (parse) failures and infrastructure failures answer
     # DIFFERENT codes. The parser stage is driven entirely by the uploaded
     # bytes — a corrupt/unparseable file is the CLIENT's error (422,
@@ -217,6 +223,7 @@ async def ingest(
                 source_name=display_name, context=ingest_actor,
             )
         except Exception as exc:
+            db.rollback()  # the vector write's session state never joins this TX
             documents_service.mark_failed(db, doc, "ingest_failed")
             record_event(
                 db, "document_uploaded", object_type="document", object_id=doc.id,
@@ -238,6 +245,8 @@ async def ingest(
         "message": "Document indexed",
         "file": display_name,
         "chunks": len(chunks),
-        "ids_created": len(ids),
+        # P5: the dispatcher returns the CHUNK COUNT (the Pinecone-era
+        # ids list was dead) — the legacy field name survives unchanged.
+        "ids_created": ids,
         "document_id": str(doc.id),
     }

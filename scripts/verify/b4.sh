@@ -2,21 +2,21 @@
 # =============================================================================
 # scripts/verify/b4.sh — B4 live verification (Part 3 of the review mandate)
 #
-# ALL Pinecone work happens in a UNIQUE PER-RUN NAMESPACE
-# (multi-user-test-<stamp>-<rand>, A5.4): the namespace starts EMPTY and
-# only this run writes to it, so the cleanup trap deletes it WHOLE
-# (delete_all, guarded to the multi-user-test-* prefix) — a killed run can
-# no longer poison a shared namespace (the 55,598-vector lesson). The
-# real/legacy namespace (enterprise-agentic-rag) is only ever READ via
-# describe_index_stats before/after, to prove it stayed untouched.
+# P7.4 (pgvector default): the scratch DB gets the CI-parity two-role
+# bootstrap and the container runs as rag_app — RLS exactly as production.
+# There is NO Pinecone write path in the product anymore; the per-run
+# namespace machinery (A5.4) and the rag-v2/legacy stats guards are removed
+# — the rag-v2/legacy exact-id guards live at the P7.4 BATCH level
+# (docs/evidence/pgvector-p7-evidence.md).
 #
-# Per-document verification by EXPLICIT VECTOR-ID ENUMERATION (index.list in
-# the test namespace), never the stats counter. LLM budget: ONE real chat
-# request (user A retrieves their private doc through the full chat path);
-# the other retrieval proofs run at retriever level (embedding-only, same
-# production filter code path).
+# Per-document verification by EXACT document_chunks ROW probes (psql in
+# the scratch DB), never counters or RLS-filtered reads. LLM/embedding
+# budget: ONE real chat request (user A retrieves their private doc
+# through the full chat path) + real embeddings for the ingested docs
+# (the operator CLIs cross the OWNER backend, §5.3); the other retrieval
+# proofs run at retriever level (hash-free — real query embeddings only).
 #
-# Re-run:  bash scripts/verify/b4.sh   (needs OPENAI + PINECONE keys in .env)
+# Re-run:  bash scripts/verify/b4.sh   (needs the OPENAI key in .env)
 # =============================================================================
 set -u
 cd "$(dirname "$0")/../.."
@@ -40,12 +40,6 @@ DB=enterprise-agentic-rag-db-1
 APP=rag-verify-b4
 APP_CAPS=rag-verify-b4-caps
 DBV=rag_verify_b4
-NS="multi-user-test-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
-case "$NS" in
-  multi-user-test-*) ;;   # per-run namespace: cleanup may delete it whole
-  *) echo "REFUSING: bad namespace '$NS'" >&2; exit 1 ;;
-esac
-LEGACY_NS=enterprise-agentic-rag
 PORT=8082; PORT_CAPS=8085
 BASE=http://127.0.0.1:$PORT
 TMP=$(mktemp -d)
@@ -67,36 +61,48 @@ ckn() { local d="$1" n="$2" h="$3"
   else echo "PASS  $d  (absent: $n)"; PASS=$((PASS+1)); fi; }
 note() { echo "---- $*"; }
 psql() { dc exec $DB psql -U rag -d $DBV -Atc "$1"; }
+# P7.4: the product default is pgvector — the scratch DB gets the CI-parity
+# two-role split and the app containers run as rag_app (RLS exactly as
+# production). env_val applies COMPOSE dotenv semantics (strip one pair of
+# surrounding quotes + CR) — raw sed passes quotes through and poisoned the
+# golden wrapper's OpenAI key (401) on its first runs.
+env_val() {
+  local v
+  v=$(sed -n "s/^$1=//p" .env | head -n 1) || return 1
+  v="${v%$''}"
+  case "$v" in
+    "*") v="${v#\"}"; v="${v%\"}" ;;
+    '*'*) v="${v#'}"; v="${v%'}" ;;
+  esac
+  printf '%s' "$v"
+}
+OWNER_PW=$(env_val RAG_OWNER_PASSWORD)
+APP_PW=$(env_val RAG_APP_PASSWORD)
+[ -n "$OWNER_PW" ] && [ -n "$APP_PW" ] || { echo "REFUSING: RAG_OWNER_PASSWORD/RAG_APP_PASSWORD missing in .env (the P4 two-role split)" >&2; exit 1; }
 
-# python helpers that run INSIDE the app container (repo bind mount + env set)
-py_list_ns() { dc exec -i $APP python -c "
-from pinecone.exceptions import NotFoundException
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-try:
-    ids = [i for page in idx.list(namespace='$NS') for i in page]
-except NotFoundException:
-    ids = []   # empty/unknown namespace lists as 404
-print(' '.join(sorted(ids)))
-" 2>/dev/null; }
-py_stats() { dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-import json
-s = ensure_index().describe_index_stats()
-ns = s.namespaces or {}
-print(json.dumps({k: v.vector_count for k, v in ns.items()}, sort_keys=True))
-" 2>/dev/null; }
+# python helpers that run INSIDE the app container (repo bind mount + env set).
+# P7.4: chunk visibility checks run through the STORE under an explicit
+# AccessContext (the honest RLS read, the same shape production uses) —
+# never a context-less count (the P4 lesson: it sees only org rows).
+chunks_for() { dc exec -i $APP python -c "
+from app.core.config import get_settings
+from app.core.db import get_sessionmaker
+from app.rag.vector_backend import PgVectorStore
+from app.services.access import AccessContext
+from tests.test_vectorstore_contract import _HashEmbedder
+import sys
+uid = sys.argv[1]
+q = sys.argv[2]
+store = PgVectorStore(session_factory=get_sessionmaker(get_settings().database_url),
+                      embedder=_HashEmbedder())
+hits = store.search(q, context=AccessContext(user=uid) if uid != 'ORG' else None,
+                    k=50)
+print(' '.join(sorted(str(h.metadata['doc_id']) for h in hits)))
+" "$1" "$2" 2>/dev/null; }
 
 cleanup() {
-  # A5.4: the per-run namespace was created EMPTY for this run and only
-  # this run wrote to it — delete it whole (guarded to multi-user-test-*).
-  if [[ "$NS" == multi-user-test-* ]]; then
-    dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-ensure_index().delete(delete_all=True, namespace='$NS')
-print('per-run namespace cleared')
-" >/dev/null 2>&1
-  fi
+  # P7.4: the per-run Pinecone namespace trap is GONE — no Pinecone write
+  # path exists on the pgvector default.
   docker rm -f $APP $APP_CAPS >/dev/null 2>&1
   dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
   rm -rf "$TMP"
@@ -104,47 +110,33 @@ print('per-run namespace cleared')
 trap cleanup EXIT
 
 echo "=============================================================="
-echo "B4 LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — disposable db $DBV — namespace $NS"
+echo "B4 LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — disposable db $DBV (pgvector, two-role)"
 echo "=============================================================="
-
-if ! grep -q '^PINECONE_API_KEY=..*' .env; then
-  echo "SKIP ALL: PINECONE_API_KEY is empty in .env — B4 live checks need real Pinecone."
-  exit 0
-fi
 
 # --- old-namespace baseline (must not change across the whole run) ------------
 docker rm -f $APP $APP_CAPS >/dev/null 2>&1   # defensive: stale runs must not block bring-up
 dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
 dc exec $DB createdb -U rag $DBV >/dev/null
+# P7.4: pgvector + the CI-parity two-role bootstrap in EVERY scratch DB
+dc exec $DB psql -U rag -d $DBV -c 'CREATE EXTENSION IF NOT EXISTS vector;' >/dev/null
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  -v owner_pw="$OWNER_PW" -v app_pw="$APP_PW" \
+  < scripts/sql/bootstrap-existing.sql >/dev/null || { echo "REFUSING: bootstrap-existing.sql failed" >&2; exit 1; }
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  < scripts/sql/rls-bootstrap.sql >/dev/null || { echo "REFUSING: rls-bootstrap.sql failed" >&2; exit 1; }
 REPO_WIN=$(cygpath -w "$PWD")
 dc run -d --name $APP --network $NET -p 127.0.0.1:$PORT:8080 \
   -v "${REPO_WIN}:/app" \
-  -e DATABASE_URL="postgresql+psycopg://rag:rag@db:5432/$DBV" \
+  -e DATABASE_URL="postgresql+psycopg://rag_app:$APP_PW@db:5432/$DBV" \
+  -e ALEMBIC_DATABASE_URL="postgresql+psycopg://rag_owner:$OWNER_PW@db:5432/$DBV" \
   -e RUN_MIGRATIONS_ON_STARTUP=true -e COOKIE_SECURE=false -e APP_ENV=development \
   -e ADMIN_API_KEY=verify-admin-key -e LOGIN_RATE_LIMIT_PER_MINUTE=1000 \
-  -e PINECONE_NAMESPACE=$NS -e ENABLE_WEB_FALLBACK=false \
   enterprise-agentic-rag-app:latest \
   uvicorn app.main:app --host 0.0.0.0 --port 8080 >/dev/null
 for i in $(seq 1 60); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/health)" = "200" ] && break; sleep 2
 done
 ck "disposable app healthy" "200" "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/health)"
-
-# --- H9 baseline: rag-v2 by exact ids (compared again at the end) --------------
-ragv2_ids() { dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = []
-for page in idx.list(namespace='rag-v2', limit=100):
-    ids.extend([v if isinstance(v, str) else v.id
-                for v in (page if isinstance(page, list) else page.vectors)])
-print(' '.join(sorted(ids)) if ids else '(empty)')
-" 2>/dev/null; }
-RAGV2_BEFORE=$(ragv2_ids)
-echo "      rag-v2 baseline (ids): $RAGV2_BEFORE"
-
-STATS_BEFORE=$(py_stats)
-echo "      old-namespace baseline: $STATS_BEFORE"
 
 # --- fixture data + users ------------------------------------------------------
 mkdir -p "$TMP/orgdir"
@@ -180,10 +172,9 @@ PA_OUT=$(dc exec -i $APP python -m app.cli ingest-private /tmp/adir/policy-notes
 echo "      A ingest raw: $PA_OUT"
 ckc "private doc A indexed" "private document" "$PA_OUT"
 PA_DOC_ID=$(printf '%s' "$PA_OUT" | grep -o '[0-9a-f-]\{36\}' | head -1)
-S_ORG=$(py_list_ns)
-N_ORG=$(printf '%s' "$S_ORG" | wc -w | tr -d ' ')
-ck "test namespace populated (org + A private vectors)" "YES" "$([ "$N_ORG" -gt 0 ] && echo YES || echo NO)"
-echo "      vector ids in test namespace after org+A ingest: $N_ORG"
+CH_TOTAL=$(psql "SELECT count(*) FROM document_chunks;")
+ck "scratch chunks populated (org + A private documents)" "YES" "$([ "$CH_TOTAL" -gt 0 ] && echo YES || echo NO)"
+echo "      document_chunks rows after org+A ingest: $CH_TOTAL"
 
 # ===== same filename, second owner: no collision ================================
 note "CHECK same-filename upload by two owners"
@@ -193,9 +184,8 @@ echo "      B ingest raw: $PB_OUT"
 PB_DOC_ID=$(printf '%s' "$PB_OUT" | grep -o '[0-9a-f-]\{36\}' | head -1)
 ck "two docs share display_name, distinct ids" "2" "$(psql "SELECT count(*) FROM documents WHERE display_name='policy-notes.txt';")"
 ck "distinct document ids for same filename" "2" "$(psql "SELECT count(DISTINCT id) FROM documents WHERE display_name='policy-notes.txt';")"
-S_ALL=$(py_list_ns)
-N_ALL=$(printf '%s' "$S_ALL" | wc -w | tr -d ' ')
-ck "same filename two owners: vector count grew by exactly B's chunks" "$((N_ORG + $(psql "SELECT COALESCE(chunk_count,0) FROM documents WHERE id='$PB_DOC_ID';"))) " "$((N_ALL)) "
+CH_ALL=$(psql "SELECT count(*) FROM document_chunks;")
+ck "same filename two owners: chunk count grew by exactly B's chunks" "$((CH_TOTAL + $(psql "SELECT COALESCE(chunk_count,0) FROM documents WHERE id='$PB_DOC_ID';"))) " "$((CH_ALL)) "
 
 # ===== full chat path: A retrieves THEIR private doc (real graph, 1 call) ======
 note "CHECK retrieval ACL: user A full chat path (REAL graph call)"
@@ -223,14 +213,15 @@ ckc "A's chat used the private KB" "private_kb" "$TR"
 note "CHECK retrieval ACL: user B + legacy org-only + fail-closed (retriever-level)"
 BRES=$(dc exec -i $APP python -c "
 from app.core.db import get_sessionmaker
-from app.services import users, retrieval
+from app.services import users
 from app.rag.vectorstore import get_retriever
+from app.services.access import AccessContext
 db = get_sessionmaker()()
 b = users.get_by_username(db, 'checkb4userb')
 a = users.get_by_username(db, 'checkb4usera')
-docs = get_retriever(retrieval.retrieval_filter_for(b)).invoke('finance policy system access')
+docs = get_retriever(AccessContext(user=b.id)).invoke('finance policy system access')
 print('B-DOCS', sorted(d.metadata.get('doc_id','') for d in docs))
-docs_a = get_retriever(retrieval.retrieval_filter_for(a)).invoke('finance policy system access')
+docs_a = get_retriever(AccessContext(user=a.id)).invoke('finance policy system access')
 print('A-DOCS', sorted(d.metadata.get('doc_id','') for d in docs_a))
 " 2>&1)
 echo "      B/A retrieval raw: $(printf '%s' "$BRES" | grep -E '^(B-DOCS|A-DOCS)' | tr '\n' '; ')"
@@ -243,103 +234,78 @@ ckn "B's retrieval EXCLUDES A's private doc" "$PA_DOC_ID" "$B_DOCS"
 ckc "A's retrieval includes their private doc" "$PA_DOC_ID" "$A_DOCS"
 ckn "A's retrieval excludes B's private doc" "$PB_DOC_ID" "$A_DOCS"
 LEGRES=$(dc exec -i $APP python -c "
-from app.services.retrieval import ORG_ONLY_FILTER
 from app.rag.vectorstore import get_retriever
-docs = get_retriever(ORG_ONLY_FILTER).invoke('finance policy system access')
-print('LEGACY-DOCS', sorted(d.metadata.get('doc_id','') for d in docs))
-" 2>&1 | grep '^LEGACY-DOCS' | cut -d' ' -f2-)
-ckc "legacy org-only filter sees the org doc" "$ORG_DOC_ID" "$LEGRES"
-ckn "legacy org-only filter NEVER sees private docs" "$PA_DOC_ID" "$LEGRES"
-FAILOLD=$(dc exec -i $APP python -c "
-from app.core.config import get_settings
-from app.rag.vectorstore import ensure_index, get_embeddings
-from langchain_pinecone import PineconeVectorStore
-from app.services.retrieval import ORG_ONLY_FILTER
-idx = ensure_index()
-old_store = PineconeVectorStore(index=idx, embedding=get_embeddings(), namespace='$LEGACY_NS')
-docs = old_store.as_retriever(search_kwargs={'k': 4, 'filter': ORG_ONLY_FILTER}).invoke('VPN setup steps handbook')
-print('OLD-NS-HITS', len(docs))
-" 2>&1 | grep '^OLD-NS-HITS' | cut -d' ' -f2)
-ck "fail-closed: legacy namespace vectors (no read_access) match NOTHING under the filter" "0" "$FAILOLD"
+from app.services.access import ORG_ONLY
+docs = get_retriever(ORG_ONLY).invoke('finance policy system access')
+print('ORG-DOCS', sorted(d.metadata.get('doc_id','') for d in docs))
+" 2>&1 | grep '^ORG-DOCS' | cut -d' ' -f2-)
+ckc "ORG_ONLY context sees the org doc" "$ORG_DOC_ID" "$LEGRES"
+ckn "ORG_ONLY context NEVER sees private docs" "$PA_DOC_ID" "$LEGRES"
+# (the legacy-namespace fail-closed probe was Pinecone-era — its pgvector
+# equivalent is pinned offline by the contract suite's audience matrix.)
 
-# ===== re-ingest idempotency (same doc_id upserts over itself) ==================
-note "CHECK re-ingest idempotency"
+# ===== re-ingest idempotency (same doc_id replaces itself) =====================
+note "CHECK re-ingest idempotency (pgvector replace semantics)"
 IDEM_RAW=$(dc exec -i $APP python -c "
-import time
-from app.rag.vectorstore import ensure_index, get_embeddings, add_documents
-from langchain_pinecone import PineconeVectorStore
-from langchain_core.documents import Document
 from uuid import uuid4
-idx = ensure_index()
-store = PineconeVectorStore(index=idx, embedding=get_embeddings(), namespace='$NS')
-synthetic = str(uuid4())   # decoupled from the fixture docs on purpose
+from langchain_core.documents import Document
+from app.cli import _operator_backend   # the OWNER backend — the §5.3 operator path
+from app.services.access import ORG_ONLY
+from app.core.db import get_sessionmaker
+from app.services import documents
 
-def list_ids():
-    # Pinecone is eventually consistent: poll until the expected count shows
-    for _ in range(12):
-        ids = sorted(i for page in idx.list(namespace='$NS') for i in page)
-        return ids   # first read after a short settle wait
-    return []
-
-before = list_ids()
-chunks = [Document(page_content='Company VPN handbook reingest check.', metadata={'start_index': 0})]
-ids1 = add_documents(chunks, doc_id=synthetic, scope='org', owner_id=None, source_name='vpn-handbook.txt')
-time.sleep(10)   # Pinecone eventual consistency: let the upsert land
-after1 = sorted(i for page in idx.list(namespace='$NS') for i in page)
-ids2 = add_documents(chunks, doc_id=synthetic, scope='org', owner_id=None, source_name='vpn-handbook.txt')
-time.sleep(10)
-after2 = sorted(i for page in idx.list(namespace='$NS') for i in page)
-new1 = set(after1) - set(before)
-print('IDEM', int(set(ids1) == new1), int(after1 == after2), len(after1), len(after2))
+store = _operator_backend()
+# the chunk write needs a REAL documents row (the FK + the RLS policy JOIN
+# both refuse phantom documents — the fail-closed shape); the probe uses
+# the created row's OWN uuidv7 id, decoupled from the fixture docs
+db = get_sessionmaker()()
+doc = documents.create_document(db, scope='org', owner_id=None, display_name='idem.txt',
+                                storage_path='s/i', checksum='i'*64, size_bytes=1,
+                                mime_suffix='.txt')
+db.commit(); db.close()
+synthetic = str(doc.id)
+def chunks():
+    return [Document(page_content='Company VPN handbook reingest check.', metadata={'start_index': 0})]
+n1 = store.add_chunks(chunks(), doc_id=synthetic, scope='org', owner_id=None,
+                      source_name='vpn-handbook.txt', group_id=None, context=ORG_ONLY)
+n2 = store.add_chunks(chunks(), doc_id=synthetic, scope='org', owner_id=None,
+                      source_name='vpn-handbook.txt', group_id=None, context=ORG_ONLY)
+from sqlalchemy import text
+from app.core.db import get_sessionmaker
+db = get_sessionmaker()()
+rows = db.execute(text('SELECT count(*) FROM document_chunks WHERE document_id = :d'), {'d': synthetic}).scalar_one()
+db.close()
+print('IDEM', n1, n2, rows)
 " 2>&1)
-echo "      idempotency raw: $(printf '%s' "$IDEM_RAW" | tail -2 | tr '\n' '; ')"
+echo "      idempotency raw: $(printf '%s' "$IDEM_RAW" | tail -1)"
 IDEM=$(printf '%s' "$IDEM_RAW" | grep '^IDEM' | cut -d' ' -f2-)
-echo "      idempotency (same-doc upsert | stable id set | counts): $IDEM"
-ck "re-ingest writes land under the same doc_id" "1" "$(printf '%s' "$IDEM" | cut -d' ' -f1)"
-ck "re-ingest is idempotent (id set unchanged after double write)" "1" "$(printf '%s' "$IDEM" | cut -d' ' -f2)"
+ck "re-ingest writes land under the same doc_id (chunk count stable)" \
+   "1 1 1" "$(printf '%s' "$IDEM")"
 
-# ===== delete A's doc: only A's vectors go ======================================
-note "CHECK delete: vectors-first protocol removes ONLY A's vectors"
+# ===== delete A's doc: the ONE-transaction service, chunks CASCADE ==============
+note "CHECK delete: ONE transaction removes ONLY A's rows+chunks (§A9.1 since P7)"
 DEL=$(dc exec -i $APP python -c "
 from app.core.db import get_sessionmaker
 from app.services import documents as docs
-from app.rag.vectorstore import delete_document_vectors
 db = get_sessionmaker()()
 d = docs.get_document(db, '$PA_DOC_ID')
-docs.begin_delete(db, d)
-db.commit()
-delete_document_vectors('$PA_DOC_ID')   # idempotent, outside TX
-docs.complete_delete(db, d.id)
+docs.delete_document(db, d)   # ONE transaction: row + audit; chunks CASCADE; file removed
 db.commit(); db.close()
 print('deleted A doc')
 " 2>&1 | tail -1)
-ckc "A's private doc deleted via §A9.1 protocol" "deleted A doc" "$DEL"
-# per-document proof: recompute A's chunk ids from the source file with the
-# app's OWN chunk-id algorithm, then assert NONE remain in the namespace
-AGONE_RAW=$(dc exec -i $APP python -c "
-from pathlib import Path
-from app.rag.vectorstore import ensure_index, _chunk_id
-from app.services.ingestion import load_file, chunk_documents
-ids = set(i for page in ensure_index().list(namespace='$NS') for i in page)
-a_ids = {_chunk_id('$PA_DOC_ID', c) for c in chunk_documents(load_file(Path('/tmp/policy-notes-A.txt')))}
-# F7: the old first flag (a_ids <= ids - a_ids) was a tautology — the
-# intersection count below IS the assertion (ck compares it against 0).
-print('A-GONE', len(a_ids & ids))
-" 2>&1)
-echo "      A-gone raw: $(printf '%s' "$AGONE_RAW" | tail -2 | tr '\n' '; ')"
-AGONE=$(printf '%s' "$AGONE_RAW" | grep '^A-GONE' | cut -d' ' -f2-)
-ck "none of A's recomputed vector ids remain" "0" "$(printf '%s' "$AGONE" | awk '{print $NF}')"
-N_AFTER=$(py_list_ns | wc -w | tr -d ' ')
-N_BEFORE_DEL=$(printf '%s' "$S_ALL" | wc -w | tr -d ' ')
-PA_CHUNKS=$(psql "SELECT COALESCE(chunk_count,0) FROM documents WHERE id='$PA_DOC_ID';")
-ck "only A's vectors removed (count dropped by exactly A's chunk_count)" "$((N_BEFORE_DEL - PA_CHUNKS))" "$N_AFTER"
+ckc "A's private doc deleted via the ONE-transaction service" "deleted A doc" "$DEL"
+# per-document proof: the chunks are GONE by exact count (privileged probe),
+# and only A's rows disappeared (B's same-name doc keeps its chunk count)
+AGONE=$(psql "SELECT count(*) FROM document_chunks WHERE document_id='$PA_DOC_ID';")
+ck "none of A's chunk rows remain (privileged probe)" "0" "$AGONE"
 BOK=$(dc exec -i $APP python -c "
 from app.core.db import get_sessionmaker
-from app.services import users, retrieval
+from app.services import users
 from app.rag.vectorstore import get_retriever
+from app.services.access import AccessContext
 db = get_sessionmaker()()
 b = users.get_by_username(db, 'checkb4userb')
-docs = get_retriever(retrieval.retrieval_filter_for(b)).invoke('fleet vehicles policy notes')
+docs = get_retriever(AccessContext(user=b.id)).invoke('fleet vehicles policy notes')
 print('B-VISIBLE', any(d.metadata.get('doc_id')=='$PB_DOC_ID' for d in docs))
 " 2>&1 | grep '^B-VISIBLE' | cut -d' ' -f2)
 ck "B's same-name doc still fully visible after A's delete" "True" "$BOK"
@@ -354,18 +320,8 @@ ck "legacy ingest 26MB (> MAX_UPLOAD_MB=25) -> 413" "413" "$ING413"
 NODOC=$(psql "SELECT count(*) FROM documents WHERE display_name='big.txt';")
 ck "no document row left behind" "0" "$NODOC"
 
-# ===== old namespace untouched + cleanup ========================================
-note "CHECK old namespace untouched"
-STATS_AFTER=$(py_stats)
-echo "      old-namespace after: $STATS_AFTER"
-ck "legacy namespace vector count unchanged (test namespace may legitimately appear)" \
-   "$(printf '%s' "$STATS_BEFORE" | grep -o "\"$LEGACY_NS\": [0-9]*")" \
-   "$(printf '%s' "$STATS_AFTER" | grep -o "\"$LEGACY_NS\": [0-9]*")"
-
-# ===== H9: rag-v2 untouched, by exact ids =======================================
-note "CHECK H9: rag-v2 unchanged (before == after, exact ids)"
-RAGV2_AFTER=$(ragv2_ids)
-ck "rag-v2 ids unchanged across the whole run" "$RAGV2_BEFORE" "$RAGV2_AFTER"
+# P7.4: the old-namespace + rag-v2 guards are BATCH-level read-only probes
+# (the product has no Pinecone write path on the pgvector default).
 
 echo "=============================================================="
 echo "RESULT: PASS=$PASS FAIL=$FAIL SKIP=$SKIPPED  ($(date -u '+%Y-%m-%d %H:%M:%SZ'))"

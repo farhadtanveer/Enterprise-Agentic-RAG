@@ -167,7 +167,12 @@ def _ingest_one(db, *, path: Path, scope: str, owner_id, source_label: str,
     doc.storage_path = str(dest)
     doc.size_bytes = size
     doc.checksum = checksum
-    db.flush()
+    # A5.1's TX1/TX2 shape (the P7.4 live find, same as the legacy ingest
+    # route): the chunk write below runs on the OWNER backend's OWN
+    # connection — an UNCOMMITTED documents row is invisible to it (the
+    # document_chunks FK would refuse). TX1 makes the pending row durable
+    # first; the ingest result + audit commit as TX2.
+    db.commit()
     chunks = chunk_documents(load_file(dest))
     # P7.3: the write crosses the OPERATOR BACKEND (the owner credential —
     # §5.3/DECISION #2); the context stays ORG_ONLY, which the owner bypass

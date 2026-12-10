@@ -7,21 +7,19 @@
 # (USER_UPLOAD_MAX_MB=1, USER_UPLOAD_TOTAL_MB=2, USER_UPLOAD_MAX_DOCS=3,
 # USER_UPLOADS_PER_HOUR=5) so every quota code is exercisable in minutes.
 # ALL Pinecone work happens in a UNIQUE PER-RUN NAMESPACE
-# (multi-user-test-<stamp>-<rand>, A5.4): the namespace starts EMPTY and
-# only this run writes to it, so the cleanup trap may delete it WHOLE
-# (delete_all) — no namespace-wide listing anywhere (the 55,598-vector
-# lesson: list+fetch 414s at scale, and a killed run's trap poisons a
-# shared namespace; a killed run now leaves an isolated, self-named
-# namespace). rag-v2 is compared by EXACT vector ids before/after (H9).
+# P7.4 (pgvector default): NO Pinecone machinery — the scratch DB gets the
+# CI-parity two-role bootstrap, the container runs as rag_app, and every
+# proof is an exact document_chunks row probe or an audience-set probe.
+# The rag-v2/legacy exact-id guards live at the P7.4 BATCH level.
 # ENABLE_WEB_FALLBACK=false.
 #
 # Scenarios (docs/tasks/g2.md, live mandate):
 #   a corrupt docx -> generic 422 (real subprocess parse failure);
 #   a zip-bomb docx -> generic 422 (the pre-parse guard) — BOTH run FIRST
-#     (CHECK 0) against an empty namespace: zero vectors after proves the
+#     (CHECK 0) with no chunk rows yet: zero rows after proves the
 #     rejections happened BEFORE any embedding (A5.4);
 #   quota 413 / 409 quota_total / 409 quota_docs / 429 + Retry-After
-#     (the 413 again leaves the namespace empty — oversize never embeds);
+#     (the 413 again leaves zero chunk rows — oversize never embeds);
 #   admin exempt from the personal quotas;
 #   two users uploading the SAME filename (independent documents);
 #   the parallel-upload race against the total quota (committed sum bounded);
@@ -48,11 +46,6 @@ NET=enterprise-agentic-rag_default
 DB=enterprise-agentic-rag-db-1
 APP=rag-verify-g2a
 DBV=rag_verify_g2a
-NS="multi-user-test-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
-case "$NS" in
-  multi-user-test-*) ;;   # per-run namespace: cleanup may delete it whole
-  *) echo "REFUSING: bad namespace '$NS'" >&2; exit 1 ;;
-esac
 PORT=8089
 BASE=http://127.0.0.1:$PORT
 TMP=$(mktemp -d)
@@ -76,74 +69,48 @@ ckn() { local d="$1" n="$2" h="$3"
   else echo "PASS  $d  (absent: $n)"; PASS=$((PASS+1)); fi; }
 note() { echo "---- $*"; }
 psql() { dc exec $DB psql -U rag -d $DBV -Atc "$1"; }
+# P7.4: the product default is pgvector — the scratch DB gets the CI-parity
+# two-role split and the app containers run as rag_app (RLS exactly as
+# production). env_val applies COMPOSE dotenv semantics (strip one pair of
+# surrounding quotes + CR) — raw sed passes quotes through and poisoned the
+# golden wrapper's OpenAI key (401) on its first runs.
+env_val() {
+  local v
+  v=$(sed -n "s/^$1=//p" .env | head -n 1) || return 1
+  v="${v%$'
+'}"
+  case "$v" in
+    "*") v="${v#\"}"; v="${v%\"}" ;;
+    '*'*) v="${v#'}"; v="${v%'}" ;;
+  esac
+  printf '%s' "$v"
+}
+OWNER_PW=$(env_val RAG_OWNER_PASSWORD)
+APP_PW=$(env_val RAG_APP_PASSWORD)
+[ -n "$OWNER_PW" ] && [ -n "$APP_PW" ] || { echo "REFUSING: RAG_OWNER_PASSWORD/RAG_APP_PASSWORD missing in .env (the P4 two-role split)" >&2; exit 1; }
 jsonget() { dc exec -i $APP python -c "
 import json, sys
 print(json.loads(sys.stdin.read()).get('$1', ''))
 " 2>/dev/null; }
 uid_of() { psql "SELECT id FROM users WHERE username='$1'"; }
 
-vec_ids_for() { # $1 = document id -> its EXACT production vector ids,
-  # recomputed from the STORED FILE (uploads/<id>/<id>.<ext>) through the
-  # production load+chunk+_chunk_id path and FETCHED by id. Never a
-  # namespace-wide list (this script's scale makes list+fetch 414), never
-  # raw-content hashing (the splitter owns the chunk text).
-  local want="$1" tries=0 got=""
-  while [ "$tries" -lt 6 ] && [ -z "$got" ]; do
-    tries=$((tries+1))
-    [ "$tries" -gt 1 ] && sleep 2  # ride out Pinecone upsert lag
-  got=$(dc exec $APP python -c "
-from pathlib import Path
-from app.rag.vectorstore import ensure_index, _chunk_id
-from app.services.ingestion import _load_local, chunk_documents
-doc_id = '$want'
-paths = list((Path('/app/uploads') / doc_id).glob(doc_id + '.*'))
-if not paths:
-    print('', end='')
-else:
-    chunks = chunk_documents(_load_local(paths[0]))
-    cids = [_chunk_id(doc_id, c) for c in chunks][:50]
-    idx = ensure_index()
-    fetched = idx.fetch(ids=cids, namespace='$NS').vectors
-    print(' '.join(i for i in cids if i in fetched))
-" </dev/null 2>/dev/null)
-  done
-  printf '%s' "$got"
-}
-ragv2_ids() { dc exec -i $APP python -c " # noqa: stdin closed below
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = []
-for page in idx.list(namespace='rag-v2', limit=100):
-    ids.extend([v if isinstance(v, str) else v.id
-                for v in (page if isinstance(page, list) else page.vectors)])
-print(' '.join(sorted(ids)) if ids else '(empty)')
-" </dev/null 2>/dev/null; }
+# Exact CHUNK-COUNT probes (P7.4): privileged row counts in the scratch
+# DB replace the Pinecone vec_ids_for/ragv2_ids pair (0 means truly GONE,
+# never RLS-hidden; the bootstrap role bypasses row security).
+chunks_of() { psql "SELECT count(*) FROM document_chunks WHERE document_id='$1';"; }
 
 cleanup() {
-  # A5.4: the per-run namespace was created EMPTY for this run and only
-  # this run wrote to it — deleting it WHOLE is complete and touches
-  # nothing else (the guard above refused any non multi-user-test-* name).
-  # No namespace-wide listing (the 55,598-vector lesson).
-  if [[ "$NS" == multi-user-test-* ]]; then
-    dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-ensure_index().delete(delete_all=True, namespace='$NS')
-print('cleanup: per-run namespace cleared')
-" 2>/dev/null
-  fi
+  # P7.4: the per-run Pinecone namespace trap is GONE — no Pinecone write
+  # path exists on the pgvector default.
   docker rm -f $APP >/dev/null 2>&1
   dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
   rm -rf "$TMP"
 }
 trap cleanup EXIT
 
-ns_count() { # vectors in THIS run's namespace (0 while nothing embedded)
-  dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-s = ensure_index().describe_index_stats().namespaces or {}
-ns = s.get('$NS')
-print(ns.vector_count if ns else 0)
-" 2>/dev/null; }
+ns_count() { # chunk ROWS so far (0 while nothing embedded — the
+  # rejection-before-embedding proofs; privileged probe)
+  psql "SELECT count(*) FROM document_chunks;"; }
 
 mkuser() { # $1 username (admin session; temp credentials -> forced change)
   local made jar="$TMP/$1-jar" csrf login_code pw_code me_code
@@ -214,11 +181,11 @@ chat() { # $1 username, $2 question → conversation answer (CONVS counter++)
 }
 
 echo "=============================================================="
-echo "G2 PART A LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — db $DBV — ns $NS"
+echo "G2 PART A LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — db $DBV (pgvector, two-role)"
 echo "=============================================================="
 
-if ! grep -q '^OPENAI_API_KEY=..*' .env || ! grep -q '^PINECONE_API_KEY=..*' .env; then
-  echo "SKIP ALL: OPENAI/PINECONE keys missing in .env — the chat proofs need them."
+if ! grep -q '^OPENAI_API_KEY=..*' .env; then
+  echo "SKIP ALL: OPENAI_API_KEY missing in .env — the chat proofs need it."
   exit 0
 fi
 
@@ -226,12 +193,19 @@ fi
 docker rm -f $APP >/dev/null 2>&1
 dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
 dc exec $DB createdb -U rag $DBV >/dev/null
+# P7.4: pgvector + the CI-parity two-role bootstrap in EVERY scratch DB
+dc exec $DB psql -U rag -d $DBV -c 'CREATE EXTENSION IF NOT EXISTS vector;' >/dev/null
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  -v owner_pw="$OWNER_PW" -v app_pw="$APP_PW" \
+  < scripts/sql/bootstrap-existing.sql >/dev/null || { echo "REFUSING: bootstrap-existing.sql failed" >&2; exit 1; }
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  < scripts/sql/rls-bootstrap.sql >/dev/null || { echo "REFUSING: rls-bootstrap.sql failed" >&2; exit 1; }
 REPO_WIN=$(cygpath -w "$PWD")
 dc run -d --name $APP --network $NET -p 127.0.0.1:$PORT:8080 \
   -v "${REPO_WIN}:/app" \
-  -e DATABASE_URL="postgresql+psycopg://rag:rag@db:5432/$DBV" \
+  -e DATABASE_URL="postgresql+psycopg://rag_app:$APP_PW@db:5432/$DBV" \
+  -e ALEMBIC_DATABASE_URL="postgresql+psycopg://rag_owner:$OWNER_PW@db:5432/$DBV" \
   -e RUN_MIGRATIONS_ON_STARTUP=true -e COOKIE_SECURE=false -e APP_ENV=development \
-  -e LOGIN_RATE_LIMIT_PER_MINUTE=1000 -e PINECONE_NAMESPACE=$NS \
   -e ENABLE_WEB_FALLBACK=false \
   -e USER_UPLOAD_MAX_MB=1 -e USER_UPLOAD_TOTAL_MB=2 \
   -e USER_UPLOAD_MAX_DOCS=3 -e USER_UPLOADS_PER_HOUR=5 \
@@ -242,8 +216,6 @@ for i in $(seq 1 60); do
 done
 ck "disposable app healthy" "200" "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/health)"
 
-RAGV2_BEFORE=$(ragv2_ids)
-echo "      rag-v2 baseline (ids): $RAGV2_BEFORE"
 
 BOOTSTRAP_OUT=$(printf "g2aboss\n$ADMIN_PW\n$ADMIN_PW\n" | dc exec -i $APP python -m app.cli bootstrap-admin 2>&1 | tail -1)
 ckc "bootstrap-admin" "created" "$BOOTSTRAP_OUT"
@@ -276,9 +248,9 @@ with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as z:
     z.writestr('word/document.xml', b'\x00' * (300 * 1024 * 1024))
 " "$TMP/f/bomb.docx" && echo "      zip-bomb fixture written (300MB declared, compressed on disk)"
 
-# ===== CHECK 0: parse failures FIRST, against an empty namespace ===============
+# ===== CHECK 0: parse failures FIRST, before any embedding (no chunk rows) =====
 # A5.4: the corrupt docx and the zip-bomb run BEFORE any successful upload —
-# the namespace is empty, so zero vectors after the two 422s proves both
+# the scratch DB has no chunk rows, so zero rows after the two 422s proves both
 # rejections happened BEFORE any embedding.
 note "CHECK 0: corrupt + zip-bomb docx (real subprocess parse) -> 422, zero embeddings"
 ck "corrupt docx -> 422 (child parse failure)" "422" "$(up dave "$TMP/f/corrupt.docx" corrupt.docx)"
@@ -289,13 +261,13 @@ ck "no INDEXED row survived either failure" "0" \
   "$(psql "SELECT count(*) FROM documents WHERE owner_id='$(uid_of dave)' AND status='indexed'")"
 ck "both failures left failed rows" "2" \
   "$(psql "SELECT count(*) FROM documents WHERE owner_id='$(uid_of dave)' AND status='failed'")"
-ck "rejections happened BEFORE any embedding (namespace still empty)" "0" "$(ns_count)"
+ck "rejections happened BEFORE any embedding (no chunk rows yet)" "0" "$(ns_count)"
 
 # ===== CHECK 1: the quota ladder (alice) =======================================
 note "CHECK 1: quota 413 / 409 quota_total / 409 quota_docs / 429 + admin exempt"
 ck "oversize file (2MB > USER_UPLOAD_MAX_MB=1) -> 413" "413" "$(up alice "$TMP/f/oversize.txt" oversize.txt)"
 ck "413 left no row" "0" "$(psql "SELECT count(*) FROM documents WHERE display_name='oversize.txt'")"
-ck "oversize rejected BEFORE any embedding (namespace still empty)" "0" "$(ns_count)"
+ck "oversize rejected BEFORE any embedding (no chunk rows yet)" "0" "$(ns_count)"
 ck "upload A (0.8MB) -> 201" "201" "$(up alice "$TMP/f/a.txt" a.txt)"
 ck "upload B (0.9MB) -> 201 (total 1.7MB)" "201" "$(up alice "$TMP/f/b.txt" b.txt)"
 C_RES=$(upcb alice "$TMP/f/c.txt" c.txt)
@@ -366,20 +338,8 @@ PRIV_UP=$(upbody bob "$TMP/f/bob-private.txt" "bob-private.txt")
 ckc "bob's private upload ok" '"scope":"private"' "$PRIV_UP"
 PRIV_DOC=$(printf '%s' "$PRIV_UP" | jsonget document_id)
 DOCIDS="$DOCIDS $PRIV_DOC"
-PRIV_IDS=$(vec_ids_for "$PRIV_DOC" "$TMP/f/bob-private.txt")
-ck "private doc has exact vector ids" ">=1" \
-  "$([ "$(printf '%s' "$PRIV_IDS" | wc -w)" -ge 1 ] && echo ">=1" || echo 0)"
-ACL_PROBE=$(dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = '''$PRIV_IDS'''.split()
-fetched = idx.fetch(ids=ids, namespace='$NS').vectors
-tokens = set()
-for i in ids:
-    tokens |= set((fetched[i].metadata or {}).get('read_access', []))
-print(sorted(tokens))
-" 2>/dev/null)
-ck "private vector tokens are exactly [user:bob]" "['user:$(uid_of bob)']" "$ACL_PROBE"
+ck "private doc has chunk rows (privileged probe)" "YES" \
+  "$([ "$(chunks_of "$PRIV_DOC")" -ge 1 ] && echo YES || echo NO)"
 ck "bob retrieves his private doc (200)" "200" \
   "$(curl -s -o /dev/null -w '%{http_code}' -b "$TMP/bob-jar" $BASE/api/documents/$PRIV_DOC)"
 ck "carol gets 404 on bob's private doc" "404" \
@@ -392,6 +352,55 @@ ck "admin org upload (org endpoint) -> 201" "201" "$(printf '%s' "$ORG_RES" | ta
 ORG_DOC=$(printf '%s' "$ORG_RES" | head -n -1 | jsonget document_id)
 ck "org note is scope=org in the DB" "org"   "$(psql "SELECT scope FROM documents WHERE id='$ORG_DOC'")"
 DOCIDS="$DOCIDS $ORG_DOC"
+
+note "P7.4 DIAG: org doc $ORG_DOC chunks=$(chunks_of "$ORG_DOC") scope=$(psql "SELECT scope FROM documents WHERE id='$ORG_DOC'") status=$(psql "SELECT status FROM documents WHERE id='$ORG_DOC'")"
+P7DIAG=$(dc exec -i $APP python -c "
+from app.core.db import get_sessionmaker
+from app.core.config import get_settings
+from sqlalchemy import text
+url = get_settings().database_url
+print('DB', url.rsplit('@', 1)[-1])
+db = get_sessionmaker(url)()
+print('SQL-VISIBLE', db.execute(text('SELECT count(*) FROM document_chunks WHERE document_id=:d'), {'d': '$ORG_DOC'}).scalar_one())
+db.close()
+" 2>&1 | tail -3)
+echo "      P7DIAG: $P7DIAG"
+# P7.4: pgvector has NO metadata tokens — the ACL proof is the STORE's
+# audience sets (hash embedder; audience SETS, never semantic order).
+ACL_PROBE=$(dc exec -i $APP python -c "
+from app.core.config import get_settings
+from app.core.db import get_sessionmaker
+from app.rag.vector_backend import PgVectorStore
+from app.services.access import AccessContext
+from app.services import users
+import hashlib as _hl
+class _H:
+    dimension = 1536
+    def _v(self, t):
+        seed = int(_hl.sha256(t.encode()).hexdigest()[:8], 16) or 1
+        x = seed; vals = []
+        for _ in range(self.dimension):
+            x = (x * 1103515245 + 12345) % (2**31)
+            vals.append((x / float(2**30)) - 1.0)
+        return vals
+    def embed_documents(self, ts): return [self._v(t) for t in ts]
+    def embed_query(self, t): return self._v(t)
+sm = get_sessionmaker(get_settings().database_url)
+store = PgVectorStore(session_factory=sm, embedder=_H())
+db = sm()
+bob = users.get_by_username(db, 'bob')
+carol = users.get_by_username(db, 'carol')
+db.close()
+def docs(uid):
+    hits = store.search('deployments portal address', context=uid, k=50000)
+    return sorted(str(h.metadata['doc_id']) for h in hits)
+bob_docs = set(docs(AccessContext(user=bob.id)))
+carol_docs = set(docs(AccessContext(user=carol.id)))
+print('BOB-CAROL-OK' if bob_docs == {'$PRIV_DOC', '$ORG_DOC', '$BOB_DOC'}
+      and carol_docs == {'$ORG_DOC', '$CAROL_DOC'} else 'BOB-CAROL-BAD bob=' + repr(bob_docs) + ' carol=' + repr(carol_docs))
+" 2>&1 | tail -3)
+ck "bob's store view = {his private, org}; carol's = {org} only" \
+  "BOB-CAROL-OK" "$ACL_PROBE"
 
 note "CHECK 5b: the full chat path ($CONVS conversations so far — budget 4)"
 Q="According to the company knowledge base, which portal address should the bob team use for deployments?"
@@ -412,27 +421,8 @@ diag "carol" "$C_ANS"
 ckn "carol's answer NEVER cites bob's private doc" '"bob-private.txt"' "$C_ANS"
 ckc "carol's answer cites the ORG doc (positive control)" '"org-note.txt"' "$C_ANS"
 
-# ===== CHECK 6: rag-v2 untouched + legacy namespace stats =====================
-note "CHECK 6: rag-v2 unchanged (exact ids); legacy namespace untouched"
-LEGACY_STATS_BEFORE=$(dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-import json
-s = ensure_index().describe_index_stats()
-ns = s.namespaces or {}
-print(json.dumps({k: v.vector_count for k, v in ns.items()}, sort_keys=True))
-" 2>/dev/null)
-LEGACY_STATS_AFTER=$(dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-import json
-s = ensure_index().describe_index_stats()
-ns = s.namespaces or {}
-print(json.dumps({k: v.vector_count for k, v in ns.items()}, sort_keys=True))
-" 2>/dev/null)
-ck "legacy namespace untouched" \
-  "$(printf '%s' "$LEGACY_STATS_BEFORE" | grep -o '"enterprise-agentic-rag": [0-9]*')" \
-  "$(printf '%s' "$LEGACY_STATS_AFTER" | grep -o '"enterprise-agentic-rag": [0-9]*')"
-RAGV2_AFTER=$(ragv2_ids)
-ck "rag-v2 ids unchanged across the whole run" "$RAGV2_BEFORE" "$RAGV2_AFTER"
+# P7.4: the rag-v2/legacy guards are BATCH-level read-only probes (the
+# product on the pgvector default has no Pinecone write path).
 
 echo "=============================================================="
 if [ "$FAIL" -gt 0 ]; then
@@ -441,7 +431,7 @@ if [ "$FAIL" -gt 0 ]; then
 fi
 echo "=============================================================="
 echo "RESULT: PASS=$PASS FAIL=$FAIL SKIP=$SKIPPED  ($(date -u '+%Y-%m-%d %H:%M:%SZ'))"
-echo "NOTE: Pinecone writes confined to the per-run namespace $NS; trap deleted it whole (A5.4)."
+echo "NOTE: ZERO Pinecone writes (the pgvector default has no Pinecone write path; P7.4)."
 echo "NOTE: chat conversations used: $(ls "$TMP"/conv-* 2>/dev/null | wc -l | tr -d ' ') (budget 4)."
 echo "=============================================================="
 [ "$FAIL" -eq 0 ]

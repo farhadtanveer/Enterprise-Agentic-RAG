@@ -7,14 +7,14 @@
 # PER-RUN NAMESPACE (multi-user-test-<stamp>-<rand>, A5.4): it starts
 # EMPTY and only this run writes to it, so the cleanup trap deletes it
 # WHOLE (delete_all, guarded to the multi-user-test-* prefix) — a killed
-# run can no longer poison a shared namespace (the 55,598-vector lesson).
-# The legacy namespace is only read via describe_index_stats before/after.
+# P7.4: NO Pinecone machinery — the product on the pgvector default has
+# no Pinecone write path; delete proofs are exact chunk-count probes.
 # Deletion proofs use EXACT vector ids — the script fetches the concrete
 # ids of each document and asserts those ids are gone afterwards (never
 # namespace stats).
 # Real LLM calls: ZERO (B6 has no chat).
 #
-# Re-run:  bash scripts/verify/b6.sh   (needs PINECONE key for the delete proofs)
+# Re-run:  bash scripts/verify/b6.sh   (no external keys needed)
 # =============================================================================
 set -u
 cd "$(dirname "$0")/../.."
@@ -34,12 +34,6 @@ NET=enterprise-agentic-rag_default
 DB=enterprise-agentic-rag-db-1
 APP=rag-verify-b6
 DBV=rag_verify_b6
-NS="multi-user-test-$(date -u +%Y%m%dT%H%M%SZ)-$RANDOM"
-case "$NS" in
-  multi-user-test-*) ;;   # per-run namespace: cleanup may delete it whole
-  *) echo "REFUSING: bad namespace '$NS'" >&2; exit 1 ;;
-esac
-LEGACY_NS=enterprise-agentic-rag
 PORT=8087
 BASE=http://127.0.0.1:$PORT
 TMP=$(mktemp -d)
@@ -62,51 +56,40 @@ ckn() { local d="$1" n="$2" h="$3"
   else echo "PASS  $d  (absent: $n)"; PASS=$((PASS+1)); fi; }
 note() { echo "---- $*"; }
 psql() { dc exec $DB psql -U rag -d $DBV -Atc "$1"; }
+# P7.4: the product default is pgvector — the scratch DB gets the CI-parity
+# two-role split and the app containers run as rag_app (RLS exactly as
+# production). env_val applies COMPOSE dotenv semantics (strip one pair of
+# surrounding quotes + CR) — raw sed passes quotes through and poisoned the
+# golden wrapper's OpenAI key (401) on its first runs.
+env_val() {
+  local v
+  v=$(sed -n "s/^$1=//p" .env | head -n 1) || return 1
+  v="${v%$''}"
+  case "$v" in
+    "*") v="${v#\"}"; v="${v%\"}" ;;
+    '*'*) v="${v#'}"; v="${v%'}" ;;
+  esac
+  printf '%s' "$v"
+}
+OWNER_PW=$(env_val RAG_OWNER_PASSWORD)
+APP_PW=$(env_val RAG_APP_PASSWORD)
+[ -n "$OWNER_PW" ] && [ -n "$APP_PW" ] || { echo "REFUSING: RAG_OWNER_PASSWORD/RAG_APP_PASSWORD missing in .env (the P4 two-role split)" >&2; exit 1; }
 jsonget() { dc exec -i $APP python -c "
 import json, sys
 print(json.loads(sys.stdin.read()).get('$1', ''))
 " 2>/dev/null; }
 
-# Exact vector ids of one document (space-separated) — list -> fetch ->
-# metadata match in the test namespace. Never stats counters.
-vec_ids_for() { # $1 = document id
-  dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = []
-for page in idx.list(namespace='$NS', limit=100):
-    ids.extend([v if isinstance(v, str) else v.id
-                for v in (page if isinstance(page, list) else page.vectors)])
-if ids:
-    fetched = idx.fetch(ids=ids, namespace='$NS').vectors
-    print(' '.join(i for i in ids if i in fetched
-                   and str((fetched[i].metadata or {}).get('doc_id')) == '$1'))
-" 2>/dev/null; }
-
-# How many of the given exact ids are STILL PRESENT (0 = all gone;
-# EMPTY guards against a false PASS when the upstream capture failed).
-absent_ids() { # $1 = space-separated vector ids
-  if [ -z "$(printf '%s' "$1" | tr -d ' ')" ]; then echo EMPTY; return; fi
-  dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-want = '$1'.split()
-got = idx.fetch(ids=want, namespace='$NS').vectors
-print(len([i for i in want if i in got]))
-" 2>/dev/null; }
+# Exact CHUNK-COUNT probes (P7.4): one row per (document_id, chunk_index)
+# in the scratch DB — privileged (the bootstrap role bypasses RLS, so 0
+# means the rows are truly GONE, never RLS-hidden). Replaces the Pinecone
+# vec_ids_for/absent_ids pair.
+chunks_of() { # $1 = document id
+  psql "SELECT count(*) FROM document_chunks WHERE document_id='$1';"
+}
 
 cleanup() {
-  # A5.4: the per-run namespace was created EMPTY for this run and only
-  # this run wrote to it — delete it WHOLE (the guard above refused any
-  # non multi-user-test-* name). No namespace-wide listing (the 55,598
-  # lesson). The per-document delete proofs above stay by-EXACT-id.
-  if [[ "$NS" == multi-user-test-* ]]; then
-    dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-ensure_index().delete(delete_all=True, namespace='$NS')
-print('cleanup: per-run namespace cleared')
-" 2>/dev/null
-  fi
+  # P7.4: the per-run Pinecone namespace trap is GONE — no Pinecone write
+  # path exists on the pgvector default.
   docker rm -f $APP >/dev/null 2>&1
   dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
   rm -rf "$TMP"
@@ -114,19 +97,26 @@ print('cleanup: per-run namespace cleared')
 trap cleanup EXIT
 
 echo "=============================================================="
-echo "B6 LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — disposable db $DBV — namespace $NS"
+echo "B6 LIVE VERIFICATION — $(date -u '+%Y-%m-%d %H:%M:%SZ') — disposable db $DBV (pgvector, two-role)"
 echo "=============================================================="
 
 # --- bring up the disposable environment -------------------------------------
 docker rm -f $APP >/dev/null 2>&1
 dc exec $DB dropdb -U rag --if-exists $DBV >/dev/null 2>&1
 dc exec $DB createdb -U rag $DBV >/dev/null
+# P7.4: pgvector + the CI-parity two-role bootstrap in EVERY scratch DB
+dc exec $DB psql -U rag -d $DBV -c 'CREATE EXTENSION IF NOT EXISTS vector;' >/dev/null
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  -v owner_pw="$OWNER_PW" -v app_pw="$APP_PW" \
+  < scripts/sql/bootstrap-existing.sql >/dev/null || { echo "REFUSING: bootstrap-existing.sql failed" >&2; exit 1; }
+dc exec -i $DB psql -U rag -d $DBV -v ON_ERROR_STOP=1 \
+  < scripts/sql/rls-bootstrap.sql >/dev/null || { echo "REFUSING: rls-bootstrap.sql failed" >&2; exit 1; }
 REPO_WIN=$(cygpath -w "$PWD")
 dc run -d --name $APP --network $NET -p 127.0.0.1:$PORT:8080 \
   -v "${REPO_WIN}:/app" \
-  -e DATABASE_URL="postgresql+psycopg://rag:rag@db:5432/$DBV" \
+  -e DATABASE_URL="postgresql+psycopg://rag_app:$APP_PW@db:5432/$DBV" \
+  -e ALEMBIC_DATABASE_URL="postgresql+psycopg://rag_owner:$OWNER_PW@db:5432/$DBV" \
   -e RUN_MIGRATIONS_ON_STARTUP=true -e COOKIE_SECURE=false -e APP_ENV=development \
-  -e LOGIN_RATE_LIMIT_PER_MINUTE=1000 -e PINECONE_NAMESPACE=$NS \
   -e ENABLE_WEB_FALLBACK=false \
   enterprise-agentic-rag-app:latest \
   uvicorn app.main:app --host 0.0.0.0 --port 8080 >/dev/null
@@ -135,18 +125,8 @@ for i in $(seq 1 60); do
 done
 ck "disposable app healthy" "200" "$(curl -s -o /dev/null -w '%{http_code}' $BASE/api/health)"
 
-# --- H9 baseline: rag-v2 by exact ids (compared again at the end) --------------
-ragv2_ids() { dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-idx = ensure_index()
-ids = []
-for page in idx.list(namespace='rag-v2', limit=100):
-    ids.extend([v if isinstance(v, str) else v.id
-                for v in (page if isinstance(page, list) else page.vectors)])
-print(' '.join(sorted(ids)) if ids else '(empty)')
-" 2>/dev/null; }
-RAGV2_BEFORE=$(ragv2_ids)
-echo "      rag-v2 baseline (ids): $RAGV2_BEFORE"
+# H9 (P7.4): the rag-v2/legacy guards are BATCH-level read-only probes
+# (the product has no Pinecone write path on the pgvector default).
 
 BOOTSTRAP_OUT=$(printf "verifyboss6\n$ADMIN_PW\n$ADMIN_PW\n" | dc exec -i $APP python -m app.cli bootstrap-admin 2>&1 | tail -1)
 ckc "bootstrap-admin" "created" "$BOOTSTRAP_OUT"
@@ -250,34 +230,15 @@ DOCID5=$(printf '%s' "$UP" | jsonget document_id)
 DOCIDS="$DOCIDS $DOCID5"
 LISTING=$(curl -s -b "$TMP/admin-jar" $BASE/api/admin/documents)
 ckc "org doc appears in the listing" "b6-org-note.txt" "$LISTING"
-VID5=$(vec_ids_for "$DOCID5")
-ck "org doc has exact vector ids before delete" ">=1" \
-  "$([ "$(printf '%s' "$VID5" | wc -w)" -ge 1 ] && echo ">=1" || echo 0)"
-STATS_BEFORE=$(dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-import json
-s = ensure_index().describe_index_stats()
-ns = s.namespaces or {}
-print(json.dumps({k: v.vector_count for k, v in ns.items()}, sort_keys=True))
-" 2>/dev/null)
-echo "      namespace stats before: $STATS_BEFORE"
+CH5_BEFORE=$(chunks_of "$DOCID5")
+ck "org doc has chunk rows before delete" "YES" "$([ "$CH5_BEFORE" -ge 1 ] && echo YES || echo NO)"
 DELANY=$(curl -s -o /dev/null -w '%{http_code}' -b "$TMP/admin-jar" -X DELETE \
   $BASE/api/admin/documents/$DOCID5 -H "X-CSRF-Token: $ACSRF")
 ck "admin deletes ANY document (org) -> 200" "200" "$DELANY"
 DEL404=$(curl -s -o /dev/null -w '%{http_code}' -b "$TMP/admin-jar" -X DELETE \
   $BASE/api/admin/documents/00000000-0000-0000-0000-000000000000 -H "X-CSRF-Token: $ACSRF")
 ck "unknown document id -> 404" "404" "$DEL404"
-ck "org doc vectors deleted BY ID (exact ids absent)" "0" "$(absent_ids "$VID5")"
-STATS_AFTER=$(dc exec -i $APP python -c "
-from app.rag.vectorstore import ensure_index
-import json
-s = ensure_index().describe_index_stats()
-ns = s.namespaces or {}
-print(json.dumps({k: v.vector_count for k, v in ns.items()}, sort_keys=True))
-" 2>/dev/null)
-LEGACY_STATS_BEFORE=$(printf '%s' "$STATS_BEFORE" | grep -o "\"$LEGACY_NS\": [0-9]*")
-LEGACY_STATS_AFTER=$(printf '%s' "$STATS_AFTER" | grep -o "\"$LEGACY_NS\": [0-9]*")
-ck "legacy namespace untouched" "$LEGACY_STATS_BEFORE" "$LEGACY_STATS_AFTER"
+ck "org doc chunks cascaded with the row (privileged probe)" "0" "$(chunks_of "$DOCID5")"
 
 # ===== 6. private documents: admin purge + self-delete, BY-ID proofs (C4/A9.1)
 note "CHECK 6: private docs — admin bulk-purge, then /api/me self-delete"
@@ -297,13 +258,12 @@ ING_P=$(dc exec -i $APP python -m app.cli ingest-private /tmp/b6-purge-note.txt 
 ckc "ingest-private CLI indexed a REAL private doc" "private document" "$ING_P"
 DOCID_P=$(printf '%s' "$ING_P" | sed -E 's/.*private document ([0-9a-f-]{36}).*/\1/')
 DOCIDS="$DOCIDS $DOCID_P"
-VID_P=$(vec_ids_for "$DOCID_P")
-ck "purge-target private doc has exact vector ids" ">=1" \
-  "$([ "$(printf '%s' "$VID_P" | wc -w)" -ge 1 ] && echo ">=1" || echo 0)"
+CH_P=$(chunks_of "$DOCID_P")
+ck "purge-target private doc has chunk rows" "YES" "$([ "$CH_P" -ge 1 ] && echo YES || echo NO)"
 APURGE=$(curl -s -b "$TMP/admin-jar" -o /dev/null -w '%{http_code}' -X POST \
   "$BASE/api/admin/users/$DUID/purge-private-documents" -H "X-CSRF-Token: $ACSRF")
 ck "admin bulk-purge of that user's private docs -> 200" "200" "$APURGE"
-ck "purged doc vectors deleted BY ID (exact ids absent)" "0" "$(absent_ids "$VID_P")"
+ck "purged doc chunks cascaded (privileged probe)" "0" "$(chunks_of "$DOCID_P")"
 ck "purged doc row gone" "0" \
   "$(psql "SELECT count(*) FROM documents WHERE id='$DOCID_P'")"
 
@@ -329,9 +289,8 @@ ING_S=$(dc exec -i $APP python -m app.cli ingest-private /tmp/b6-self-note.txt \
 ckc "self-delete user owns a REAL private doc" "private document" "$ING_S"
 DOCID_S=$(printf '%s' "$ING_S" | sed -E 's/.*private document ([0-9a-f-]{36}).*/\1/')
 DOCIDS="$DOCIDS $DOCID_S"
-VID_S=$(vec_ids_for "$DOCID_S")
-ck "self-delete user's private doc has exact vector ids" ">=1" \
-  "$([ "$(printf '%s' "$VID_S" | wc -w)" -ge 1 ] && echo ">=1" || echo 0)"
+CH_S=$(chunks_of "$DOCID_S")
+ck "self-delete user's private doc has chunk rows" "YES" "$([ "$CH_S" -ge 1 ] && echo YES || echo NO)"
 PURGE=$(curl -s -b "$SJAR" -o /dev/null -w '%{http_code}' -X POST \
   "$BASE/api/admin/users/$SUID/purge-private-documents" -H "X-CSRF-Token: $SSRF")
 ck "purge-private-documents by plain user on self -> 403" "403" "$PURGE"
@@ -341,7 +300,7 @@ ck "self-delete without confirm -> 422" "422" "$NOC"
 DELETED=$(curl -s -b "$SJAR" -o /dev/null -w '%{http_code}' -X DELETE \
   "$BASE/api/me?confirm=true" -H "X-CSRF-Token: $SSRF")
 ck "self-delete with confirm -> 200" "200" "$DELETED"
-ck "self-deleted user's private doc vectors deleted BY ID" "0" "$(absent_ids "$VID_S")"
+ck "self-deleted user's doc chunks cascaded (privileged probe)" "0" "$(chunks_of "$DOCID_S")"
 ck "self-deleted user's doc row gone" "0" \
   "$(psql "SELECT count(*) FROM documents WHERE id='$DOCID_S'")"
 ck "self-deleted user row gone" "0" \
@@ -352,11 +311,6 @@ RELOG2=$(curl -s -o /dev/null -w '%{http_code}' -X POST $BASE/api/auth/login \
 ck "deleted user login -> 401" "401" "$RELOG2"
 AUD=$(psql "SELECT count(*) FROM audit_events ae WHERE ae.event_type='user_deleted' AND ae.details->>'self'='true' AND ae.actor_user_id IS NULL")
 ck "user_deleted audit event anonymized (actor NULL)" "1" "$AUD"
-
-# ===== H9: rag-v2 untouched, by exact ids =======================================
-note "CHECK H9: rag-v2 unchanged (before == after, exact ids)"
-RAGV2_AFTER=$(ragv2_ids)
-ck "rag-v2 ids unchanged across the whole run" "$RAGV2_BEFORE" "$RAGV2_AFTER"
 
 echo "=============================================================="
 echo "RESULT: PASS=$PASS FAIL=$FAIL SKIP=$SKIPPED  ($(date -u '+%Y-%m-%d %H:%M:%SZ'))"
