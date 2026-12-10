@@ -35,7 +35,7 @@ from app.core.db import get_db
 from app.models.document import Document
 from app.models.group import Group, GroupMembership
 from app.models.user import User
-from app.rag.vectorstore import add_documents, delete_document_vectors
+from app.rag.vectorstore import add_documents
 from app.services import documents as documents_service
 from app.services.access import AccessContext, DbAccessResolver
 from app.services.audit_events import record_event
@@ -370,8 +370,10 @@ def delete_document(
     user: User = Depends(get_current_user),
     db: DBSession = Depends(get_db),
 ) -> dict:
-    """§A9.1 deletion: owner (private), editors of the group, admin ANY
-    (C3 — audited, no content access). Outside the audience → 404."""
+    """Deletion: owner (private), editors of the group, admin ANY
+    (C3 — audited, no content access). Outside the audience → 404.
+    §A9.1 since P7: ONE transaction — row + audit, chunks CASCADE, file
+    removed (documents_service.delete_document)."""
     doc = documents_service.get_document(db, document_id)
     resolver = DbAccessResolver(db)
     if doc is None:
@@ -381,10 +383,7 @@ def delete_document(
             raise HTTPException(status_code=404, detail="Not found")
         if not _can_manage(user, doc, resolver):
             raise HTTPException(status_code=403, detail="Forbidden")
-    documents_service.begin_delete(db, doc)
-    db.commit()
-    delete_document_vectors(str(doc.id), context=AccessContext(user.id))  # idempotent, outside TX
-    documents_service.complete_delete(db, doc.id, actor_user_id=user.id)
+    documents_service.delete_document(db, doc, actor_user_id=user.id)
     db.commit()
     _no_store(response)
     return {"status": "deleted", "id": str(document_id)}

@@ -270,6 +270,36 @@ def test_message_role_and_status_checks_reject_bad_values():
         conn.close()
 
 
+# --- P7.2: migration 0009 drops 'deleting' from ck_documents_status ------
+# (docs/tasks/pgvector-p7.md P7.2; the P7.0 probe showed 0 such rows and
+# Farhad approved the removal — the downgrade must restore the EXACT 0008
+# four-value CHECK, quoted verbatim, like every downgrade here.)
+
+
+def test_downgrade_to_0008_restores_the_four_value_check(alembic_cfg):
+    """At 0008 the 'deleting' status was LEGAL — exactly why 0009 may only
+    land after the P7.0 probe showed 0 such rows. The downgrade proves the
+    old shape is faithfully restorable; the finalizer restores head."""
+    from alembic import command
+
+    from app.core.db import get_engine
+
+    command.downgrade(alembic_cfg, "0008")
+    engine = get_engine(TEST_URL)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text(
+                "INSERT INTO documents (scope, display_name, storage_path,"
+                " checksum, size_bytes, status)"
+                " VALUES ('org', 'x', 's/x', 'k3', 1, 'deleting')"))
+            conn.commit()
+            conn.execute(text("DELETE FROM documents WHERE checksum = 'k3'"))
+            conn.commit()
+    finally:
+        engine.dispose()
+    command.upgrade(alembic_cfg, "head")
+
+
 def test_downgrade_to_base_unstamps_the_database(alembic_cfg):
     from alembic import command
     from sqlalchemy import create_engine
@@ -292,3 +322,4 @@ def test_downgrade_to_base_unstamps_the_database(alembic_cfg):
     finally:
         engine.dispose()
         # the module-scoped alembic_cfg finalizer restores head after this
+

@@ -418,11 +418,15 @@ def test_legacy_ingest_rejects_oversize_early_and_mid_stream(client, db_session,
     assert not any(p.is_file() for p in uploads.rglob("*")) if uploads.exists() else True
 
 
-# --- deletion consistency (§A9.1, item 19) ---------------------------------------
+# --- deletion consistency (§A9.1, REWRITTEN at the P7 collapse, design §8.4) ------
 
 
-def test_complete_delete_removes_row_and_files(db_session, tmp_path, monkeypatch):
-    """TX2: after the vectors are gone, the row and the stored file go too."""
+def test_delete_document_removes_row_and_files(db_session, tmp_path, monkeypatch):
+    """ONE transaction: the row + audit go, the stored file is removed
+    under the F1 rules. (DECLARED rewrite of
+    test_complete_delete_removes_row_and_files: the TX1 'deleting' step
+    and the vectors-first ordering are REMOVED at P7, not weakened —
+    their subject, the two-system dance, no longer exists.)"""
     monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path / "uploads"))
     doc = docs_service.create_document(
         db_session, scope="org", owner_id=None, display_name="gone.txt",
@@ -434,11 +438,7 @@ def test_complete_delete_removes_row_and_files(db_session, tmp_path, monkeypatch
     doc_dir.mkdir(parents=True)
     (doc_dir / "gone.txt").write_text("content")
 
-    docs_service.begin_delete(db_session, doc)
-    db_session.commit()
-    assert doc.status == "deleting"  # TX1: queryable, hidden from listings
-
-    docs_service.complete_delete(db_session, doc.id)
+    docs_service.delete_document(db_session, doc)
     db_session.commit()
     assert docs_service.get_document(db_session, doc.id) is None
     # working-tree safety rule: only the single FILE is deleted (its path
@@ -451,7 +451,7 @@ def test_complete_delete_removes_row_and_files(db_session, tmp_path, monkeypatch
     assert ev.outcome == "ok"
 
 
-def test_complete_delete_refuses_paths_outside_upload_dir(db_session, tmp_path, monkeypatch, caplog):
+def test_delete_document_refuses_paths_outside_upload_dir(db_session, tmp_path, monkeypatch, caplog):
     """Defense-in-depth (2026-11-05 incident): a malformed storage_path whose
     parent is NOT the configured uploads/<doc_id>/ tree must never be
     rmtree'd — the row still goes, the foreign directory stays."""
@@ -466,59 +466,19 @@ def test_complete_delete_refuses_paths_outside_upload_dir(db_session, tmp_path, 
     )
     db_session.commit()
 
-    docs_service.complete_delete(db_session, doc.id)
+    docs_service.delete_document(db_session, doc)
     db_session.commit()
     assert docs_service.get_document(db_session, doc.id) is None  # row gone
     assert (foreign / "f.txt").exists()  # foreign file untouched
     assert "refusing to unlink" in caplog.text
 
 
-def test_sweep_vectors_before_rows_and_survives_outage(db_session, tmp_path, monkeypatch):
-    """§A9.1 ordering + restartability: the vector delete runs while the row
-    is still resumable; an outage leaves 'deleting'; the retry completes.
-    TX1's commit is durable in production, so after the failure the row is
-    observed through a SEPARATE session (the rollback-per-test fixture keeps
-    everything inside one outer transaction — a rollback here would undo the
-    row itself, a state production can never reach). The document gets a
-    REAL storage path under the configured upload dir: complete_delete
-    removes the file's directory, and anything else must never be deleted
-    (see test_complete_delete_refuses_paths_outside_upload_dir)."""
-    monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path / "uploads"))
-    storage_dir = tmp_path / "uploads" / "sweep-doc"
-    storage_dir.mkdir(parents=True)
-    storage_file = storage_dir / "outage.txt"
-    storage_file.write_text("content")
-    doc = docs_service.create_document(
-        db_session, scope="org", owner_id=None, display_name="outage.txt",
-        storage_path=str(storage_file), checksum="e" * 64, size_bytes=1, mime_suffix=".txt",
-    )
-    docs_service.begin_delete(db_session, doc)
-    db_session.commit()
-
-    observed = []
-    attempts = []
-
-    def first_call_fails(doc_id):
-        attempts.append(doc_id)
-        observed.append(docs_service.get_document(db_session, doc_id))
-        if len(attempts) == 1:
-            raise ConnectionError("pinecone unreachable")
-
-    with pytest.raises(ConnectionError):
-        docs_service.retry_stuck_deletes(db_session, first_call_fails)
-    # the row is still 'deleting' — resumable, never half-deleted
-    observer = _ObserverSession(bind=db_session.get_bind())
-    try:
-        stuck = docs_service.get_document(observer, doc.id)
-        assert stuck is not None and stuck.status == "deleting"
-    finally:
-        observer.close()
-    # and when the delete ran, the row was still there (vectors-first order)
-    assert observed[0] is not None and observed[0].status == "deleting"
-
-    completed = docs_service.retry_stuck_deletes(db_session, first_call_fails)
-    db_session.commit()
-    assert completed == 1 and len(attempts) == 2
-    assert docs_service.get_document(db_session, doc.id) is None  # row gone AFTER vectors
-    assert not storage_file.exists()  # the single stored file went with the row
-    assert storage_dir.exists()  # the DB-derived directory itself is never deleted
+def test_sweep_vectors_before_rows_and_survives_outage_placeholder_removed():
+    """REMOVED at the P7 §A9.1 collapse (declared): the two-system ordering
+    and sweep-restartability this test pinned (begin_delete → external
+    vector delete → retry_stuck_deletes) are REMOVED BY DESIGN (§8.4,
+    Farhad's P7 decision) — the failure mode they tolerated (an external
+    system outage mid-delete) ceases to exist when deletion is one
+    transaction and the chunks cascade. The CASCADE proofs live in
+    tests/test_a91_cascade.py. Kept as a named placeholder so the
+    removal is explicit in the suite, never silent."""

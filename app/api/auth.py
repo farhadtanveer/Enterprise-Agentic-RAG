@@ -16,7 +16,6 @@ from app.core.config import get_settings
 from app.core.db import get_db
 from app.models.user import User
 from app.services import login_throttle, passwords, sessions, users
-from app.services.access import AccessContext
 from app.services.audit_events import record_event
 from app.services.ratelimit import SlidingWindowLimiter
 
@@ -206,13 +205,13 @@ def delete_me(
     db = Depends(get_db),
 ) -> dict:
     """§A8/A9 self-delete: conversations/messages/feedback/sessions and the
-    user's PRIVATE documents (+vectors + files, §A9.1 vectors-first) go;
-    org documents are ownerless (C2) and survive; audit rows keep their
-    event counts with actor_user_id anonymized (FK ON DELETE SET NULL).
-    The last-admin guard applies to self-deletion too (409)."""
+    user's PRIVATE documents (+files; chunks cascade through the
+    documents.owner_id FK — §A9.1 since P7, no vector step) go; org
+    documents are ownerless (C2) and survive; audit rows keep their event
+    counts with actor_user_id anonymized (FK ON DELETE SET NULL). The
+    last-admin guard applies to self-deletion too (409)."""
     from fastapi import HTTPException
 
-    from app.rag.vectorstore import delete_document_vectors
     from app.services import documents as documents_service
     from app.services import users as users_service
 
@@ -224,7 +223,6 @@ def delete_me(
         raise HTTPException(status_code=409, detail={"code": "last_admin"})
     docs = documents_service.private_documents_of(db, user.id)
     for d in docs:
-        delete_document_vectors(str(d.id), context=AccessContext(user.id))
         documents_service.remove_stored_file(d.storage_path)
     user_id = user.id
     sessions.revoke_session(db, request.state.session_row)

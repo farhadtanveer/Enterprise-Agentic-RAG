@@ -143,16 +143,15 @@ def test_upload_names_its_actor_context(client, db_session, _offline_ingest):
     assert add["context"] == AccessContext(u.id)
 
 
-def test_owner_delete_carries_the_owners_context(client, db_session, monkeypatch):
-    import app.api.documents as doc_api
-    from app.services.access import AccessContext
+def test_owner_delete_is_audited_with_the_owner_as_actor(client, db_session):
+    """P7 (declared rewrite of test_owner_delete_carries_the_owners_context):
+    the vector-step context spy is gone with the §A9.1 machinery — the
+    actor semantics that matter now live in the AUDIT row (actor = the
+    deleting owner; content-free details)."""
+    from sqlalchemy import select
 
-    captured = {}
+    from app.models.audit_event import AuditEvent
 
-    def fake_vectors(doc_id, *, context=None):
-        captured["context"] = context
-
-    monkeypatch.setattr(doc_api, "delete_document_vectors", fake_vectors)
     u = make(db_session, "del-actor")
     doc = Document(scope="private", owner_id=u.id, display_name="del2.txt",
                    storage_path="s/d2", checksum="5" * 64, size_bytes=1,
@@ -162,7 +161,12 @@ def test_owner_delete_carries_the_owners_context(client, db_session, monkeypatch
     csrf = login(client, "del-actor")
     r = client.delete(f"/api/documents/{doc.id}", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 200, r.text
-    assert captured["context"] == AccessContext(u.id)
+    ev = db_session.execute(
+        select(AuditEvent).where(AuditEvent.event_type == "document_deleted")
+    ).scalar_one()
+    assert ev.actor_user_id == u.id
+    assert ev.details.get("scope") == "private"
+    assert "del2" not in str(ev.details)  # no filenames in the audit
 
 
 def test_private_upload_by_any_user(client, db_session, _offline_ingest):
@@ -356,20 +360,27 @@ def test_patch_org_doc_admin_only(client, db_session):
                         headers={"X-CSRF-Token": csrf}).status_code == 200
 
 
-def test_delete_owner_flow_vectors_first(client, db_session, monkeypatch):
-    import app.api.documents as doc_api
+def test_delete_owner_flow_cascades_the_chunks(client, db_session, admin_session):
+    """P7 (declared rewrite of test_delete_owner_flow_vectors_first): the
+    §A9.1 vectors-first ordering is REMOVED (design §8.4) — the delete is
+    one transaction and the chunks cascade with the row."""
+    from sqlalchemy import text as sa_text
 
-    def fake_vectors(doc_id, *, context=None):
-        row = _doc_row(db_session, doc_id)
-        assert row is not None, "row vanished before the vector delete (§A9.1)"
-        assert row.status == "deleting"
-
-    monkeypatch.setattr(doc_api, "delete_document_vectors", fake_vectors)
     u = make(db_session, "del-owner")
     doc = Document(scope="private", owner_id=u.id, display_name="del.txt",
                    storage_path="s/d", checksum="4" * 64, size_bytes=1, status="indexed")
     db_session.add(doc)
     db_session.commit()
+    from tests.test_vectorstore_contract import _vector_literal
+
+    for i in range(2):
+        admin_session.execute(
+            sa_text("INSERT INTO document_chunks"
+                    " (document_id, chunk_index, content, embedding, embedding_model)"
+                    " VALUES (:d, :i, 'del chunk', CAST(:v AS vector), 'm')"),
+            {"d": doc.id, "i": i, "v": _vector_literal(f"del {i}")},
+        )
+    admin_session.commit()
     doc_id = str(doc.id)
     csrf = login(client, "del-owner")
 
@@ -377,14 +388,13 @@ def test_delete_owner_flow_vectors_first(client, db_session, monkeypatch):
     assert r.status_code == 200, r.text
     db_session.expire_all()
     assert _doc_row(db_session, doc_id) is None
+    assert db_session.execute(
+        sa_text("SELECT count(*) FROM document_chunks WHERE document_id = :d"),
+        {"d": doc_id},
+    ).scalar_one() == 0
 
 
-def test_delete_authz_matrix(client, db_session, monkeypatch):
-    import app.api.documents as doc_api
-
-    deleted = []
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: deleted.append(i))
-
+def test_delete_authz_matrix(client, db_session):
     owner = make(db_session, "dm-owner")
     member = make(db_session, "dm-member")
     editor = make(db_session, "dm-editor")
@@ -424,7 +434,6 @@ def test_delete_authz_matrix(client, db_session, monkeypatch):
     csrf = login(client, "dm-admin")
     r = client.delete(f"/api/documents/{priv2_id}", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 200, r.text
-    assert deleted == [gdoc_id, priv_id, priv2_id]
     db_session.expire_all()
     assert _doc_row(db_session, gdoc_id) is None
     assert _doc_row(db_session, priv_id) is None

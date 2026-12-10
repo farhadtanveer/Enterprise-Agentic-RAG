@@ -738,36 +738,42 @@ are product rules.)*
   server or the admins who can attach a debugger. Deferred, not silently
   dropped.
 
-### A9.1 Postgres ↔ Pinecone delete consistency
+### A9.1 Delete consistency — ONE transaction (rewritten at the pgvector P7 collapse)
 
-Deletion spans two systems with no shared transaction. Ordering principle:
-**vectors first, database rows last** — a Pinecone delete-by-filter is
-idempotent and can be retried safely, whereas an orphaned vector whose
-`doc_id` no longer exists in Postgres can never be *targeted* again.
+**History:** while the vector store was Pinecone (§A9.1 original), deletion
+spanned two systems with no shared transaction. The ordering principle was
+**vectors first, database rows last** — TX1 marked the row `'deleting'`, the
+idempotent Pinecone delete-by-filter ran outside any transaction, TX2 removed
+the row + files, and a sweep (`retry_stuck_deletes` + the
+`documents-retry-deleting` CLI) resumed rows stuck by a Pinecone outage.
+That machinery was REMOVED at P7 (docs/pgvector-design.md §8.4, Farhad's
+DECISION #9): the failure mode it tolerated — an external-system outage
+mid-delete — ceases to exist when there is only one system.
 
-- **Delete one document** (user or admin):
-  1. TX1: `documents.status = 'deleting'` (row stays queryable for the sweep,
-     hidden from listings).
-  2. Outside TX: delete vectors by `{"doc_id": {"$eq": ...}}` — idempotent;
-     safe to repeat.
-  3. TX2: delete the row; delete `uploads/<doc_id>/` files; audit
-     `document_deleted`.
-  A sweep (part of the app's startup check, plus manual CLI) retries any row
-  stuck in `deleting` — the failure mode is a Pinecone outage, and the retry
-  is the same idempotent delete.
-- **Delete a user / account**: same protocol per private document first
-  (their private docs must go *before* the user row, while `doc_id`s are
-  still known), *then* a single cascade transaction deletes the user row
-  (sessions, conversations → messages → feedback go with it). If the process
-  dies mid-way: user still exists (rows intact), docs are in `deleting` and
-  the sweep resumes them — the flow is restartable, never half-deleted.
-- **What is deliberately NOT crash-consistent:** the reverse direction
-  (crash between cascade and vector delete) is prevented by the ordering
-  above; if an operator force-deletes a user row via SQL and strands vectors,
-  the audit `user_deleted` event records the `doc_id`s from step 1's
-  `details` JSON so a manual Pinecone cleanup by `doc_id` remains possible.
-- **Never** `delete_index()`; namespace-scoped operations only (same rule as
-  the legacy-vector plan, §A7).
+**Now (pgvector):** deletion is ONE transaction:
+`documents_service.delete_document(db, doc, actor_user_id=…)` deletes the
+`documents` row, the chunks go by the `document_chunks` FK `ON DELETE
+CASCADE` (migration 0006 — the cascade runs as the table owner and bypasses
+row security, so the P4b chunk write policy needs no actor on this path;
+that is why admin delete-ANY of GROUP documents works here where the old
+vectors-first step was RLS-denied), and the stored file is removed under
+the F1 rules. The caller commits. Audit: one content-free
+`document_deleted` event. Migration 0009 removed `'deleting'` from
+`ck_documents_status` — the vocabulary has no writer anymore.
+
+- **Delete one document** (user or admin): one route transaction (above);
+  idempotent (an unknown id is a clean no-op).
+- **Delete a user / account**: the per-document vector loop is gone. The
+  private documents' STORED FILES are removed while the rows still name
+  them; the user-row delete cascades sessions → conversations → messages
+  → feedback → private documents (`documents.owner_id` FK) → chunks
+  (document_chunks FK). Org/group documents are ownerless (C2) and
+  survive. Restartability: a crash mid-transaction leaves the OLD state
+  atomically — there is no half-deleted shape and no sweep.
+- **Never** `delete_index()`; the rollback-window Pinecone namespaces are
+  only ever read by exact-id guards (until P10).
+- The legal-review checklist below is unchanged.
+
 - **Not legal advice — confirm with the company's data protection contact
   (and works council, if one exists):**
   1. Is question content to OpenAI/Tavily covered by DPA/SCCs or an

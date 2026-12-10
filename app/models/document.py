@@ -24,7 +24,7 @@ class Document(Base):
             " OR (scope = 'private' AND owner_id IS NOT NULL AND group_id IS NULL)",
             name="ck_documents_scope_owner_group",
         ),
-        CheckConstraint("status IN ('pending', 'indexed', 'failed', 'deleting')", name="ck_documents_status"),
+        CheckConstraint("status IN ('pending', 'indexed', 'failed')", name="ck_documents_status"),
         # same file may legitimately exist as org AND private; dedupe is
         # advisory (§A7) — NULL keys are distinct in PG, so org rows never
         # collide; group docs dedupe per group (different groups may hold

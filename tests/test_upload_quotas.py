@@ -146,9 +146,11 @@ def test_hourly_rate_429_with_retry_after_admin_exempt(client, db_session, monke
 
 
 def test_deleting_documents_frees_the_doc_count_quota(client, db_session, monkeypatch):
+    """P7 (declared): renamed semantics — a DELETED document frees its
+    quota immediately (the row is gone in the same transaction; the old
+    'deleting' intermediate status the name referred to no longer
+    exists)."""
     monkeypatch.setattr(get_settings(), "user_upload_max_docs", 1)
-    import app.api.documents as doc_api
-    monkeypatch.setattr(doc_api, "delete_document_vectors", lambda i, **kw: None)
     u = make(db_session, "free-user")
     csrf = login(client, "free-user")
     r = upload(client, csrf, name="one.txt")

@@ -345,16 +345,12 @@ def test_members_route_404_outsider_403_member_editor_ok(client, db_session):
 # --- C2 + audit hygiene at the endpoint level ------------------------------------------
 
 
-def test_user_delete_leaves_group_documents_intact_uploaded_by_nulls(client, db_session, monkeypatch):
+def test_user_delete_leaves_group_documents_intact_uploaded_by_nulls(client, db_session):
     """C2 at the API level: DELETE /api/admin/users/{id} removes ONLY the
     user's private docs; their uploaded group docs survive with uploaded_by
-    NULL; the group itself is untouched. Vector deletion is faked (no keys
-    offline) — the same pattern as the B6 admin tests."""
-    deleted_vectors = []
-    import app.api.admin as admin_module
-
-    monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id, **kw: deleted_vectors.append(doc_id))
+    NULL; the group itself is untouched. P7 (declared): the vector-delete
+    spy is gone with the §A9.1 machinery — the chunk-cascade proof lives
+    in tests/test_a91_cascade.py."""
     acsrf = login(client, make(db_session, "c2-admin", role="admin").username)
     victim = make(db_session, "c2-victim")
     client.post("/api/admin/groups", json={"name": "c2-g"}, headers={"X-CSRF-Token": acsrf})
@@ -377,7 +373,6 @@ def test_user_delete_leaves_group_documents_intact_uploaded_by_nulls(client, db_
 
     r = client.delete(f"/api/admin/users/{victim.id}?confirm=true", headers={"X-CSRF-Token": acsrf})
     assert r.status_code == 200, r.text
-    assert deleted_vectors == [str(priv_id)]  # §A9.1: ONLY the private doc's vectors
 
     db_session.expire_all()
 

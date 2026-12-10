@@ -31,7 +31,7 @@ from app.core.db import get_db
 from app.models.document import Document
 from app.models.group import Group, GroupMembership
 from app.models.user import User
-from app.rag.vectorstore import add_documents, delete_document_vectors
+from app.rag.vectorstore import add_documents
 from app.services import documents as documents_service
 from app.services import groups as groups_service
 from app.services import sessions as sessions_service
@@ -236,13 +236,14 @@ def delete_user(
         )
     u = _get_user_or_404(db, user_id)
     _guard_last_admin(db, u, role="user", is_active=False)
-    # §A9.1: the user's PRIVATE documents (vectors + stored files) go first,
-    # while the doc rows and ids are still resolvable; the user-row cascade
-    # then removes sessions, conversations -> messages -> feedback and the
-    # private document rows. Org documents are ownerless (C2) and survive.
+    # §A9.1 since P7: the private documents' STORED FILES go first (the
+    # storage_path is only known while the rows exist); the user-row
+    # cascade then removes sessions, conversations -> messages ->
+    # feedback, the private document rows, and — through the
+    # document_chunks FK — their chunks. Org documents are ownerless
+    # (C2) and survive.
     docs = documents_service.private_documents_of(db, u.id)
     for d in docs:
-        delete_document_vectors(str(d.id), context=AccessContext(admin.id))
         documents_service.remove_stored_file(d.storage_path)
     db.execute(sa_delete(User).where(User.id == u.id))
     record_event(
@@ -262,13 +263,12 @@ def purge_private_documents(
     admin: User = Depends(require_admin),
     db: DBSession = Depends(get_db),
 ) -> dict:
-    """C4 bulk delete: all private documents of user X (+ vectors + files).
-    The user keeps their account and their chats; org documents (C2) are
-    never touched by this endpoint."""
+    """C4 bulk delete: all private documents of user X (+ files; chunks
+    cascade with the rows — §A9.1 since P7). The user keeps their account
+    and their chats; org documents (C2) are never touched."""
     u = _get_user_or_404(db, user_id)
     docs = documents_service.private_documents_of(db, u.id)
     for d in docs:
-        delete_document_vectors(str(d.id), context=AccessContext(admin.id))
         documents_service.remove_stored_file(d.storage_path)
         db.delete(d)
     record_event(
@@ -523,14 +523,13 @@ def delete_document(
     db: DBSession = Depends(get_db),
 ) -> dict:
     """C3: admin may delete ANY document (org, group, or private) — audited,
-    with no content access. 404 for unknown ids; §A9.1 vectors-first."""
+    with no content access. 404 for unknown ids. §A9.1 since P7: ONE
+    transaction — row + audit, chunks CASCADE (no vector step, no RLS
+    actor needed on the chunk path)."""
     doc = documents_service.get_document(db, document_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Not found")
-    documents_service.begin_delete(db, doc)
-    db.commit()
-    delete_document_vectors(str(doc.id), context=AccessContext(admin.id))  # idempotent, outside TX
-    documents_service.complete_delete(db, doc.id, actor_user_id=admin.id)
+    documents_service.delete_document(db, doc, actor_user_id=admin.id)
     db.commit()
     _no_store(response)
     return {"status": "deleted", "id": str(document_id)}

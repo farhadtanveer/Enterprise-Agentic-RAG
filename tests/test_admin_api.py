@@ -353,20 +353,13 @@ def test_admin_document_listing_is_org_only_metadata(client, db_session, tmp_pat
 
 
 def test_admin_can_delete_any_document_and_purge_private(client, db_session, tmp_path, monkeypatch):
+    """P7 (declared): the vector-delete spy is GONE with the §A9.1
+    machinery — the chunk-cascade proofs live in tests/test_a91_cascade.py;
+    this test keeps the C3/C4 authorization + row/audit behavior."""
     make(db_session, "purge-admin", role="admin")
     owner = make(db_session, "purge-owner")
     db_session.commit()
     org_id = _ingest_org_doc(db_session, tmp_path, monkeypatch)
-
-    deleted_vectors = []
-    deleted_contexts = []
-    import app.api.admin as admin_module
-
-    # P5.3: the fake records the CONTEXT each vector delete carries
-    monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id, *, context=None: (
-                            deleted_vectors.append(doc_id),
-                            deleted_contexts.append(context)))
 
     csrf = login(client, "purge-admin")
 
@@ -401,14 +394,6 @@ def test_admin_can_delete_any_document_and_purge_private(client, db_session, tmp
     )
     assert r.status_code == 200, r.text
     assert r.json()["purged"] == 2
-    # vectors-first consistency (§A9.1): the org-doc delete (1) + the two
-    # purged private docs (2)
-    assert len(deleted_vectors) == 3
-    assert set(deleted_vectors) == {org_id, *[str(d) for d in priv_ids]}
-    # P5.3: every vector delete named the ACTING admin
-    from app.services.access import AccessContext
-
-    assert deleted_contexts == [AccessContext(uid(db_session, "purge-admin"))] * 3
     left = db_session.execute(
         select(func.count()).select_from(Document).where(Document.scope == "private")
     ).scalar_one()
@@ -425,20 +410,15 @@ def test_admin_can_delete_any_document_and_purge_private(client, db_session, tmp
 
 
 def test_delete_user_cascades_privates_but_spares_org_docs(client, db_session, tmp_path, monkeypatch):
-    """C2: deleting a user removes their private docs (+vectors, files) but
-    NEVER org documents (ownerless); audit actor_user_id stays the admin."""
+    """C2: deleting a user removes their private docs (+files; chunks
+    cascade — tests/test_a91_cascade.py pins the chunk counts) but NEVER
+    org documents (ownerless); audit actor_user_id stays the admin.
+    P7 (declared): the per-document vector-delete loop is gone with the
+    §A9.1 machinery."""
     make(db_session, "cascader-admin", role="admin")
     doomed = make(db_session, "doomed-user")
     db_session.commit()
     org_id = _ingest_org_doc(db_session, tmp_path, monkeypatch, "survivor.txt")
-    deleted_vectors = []
-    deleted_contexts = []
-    import app.api.admin as admin_module
-
-    monkeypatch.setattr(admin_module, "delete_document_vectors",
-                        lambda doc_id, *, context=None: (
-                            deleted_vectors.append(doc_id),
-                            deleted_contexts.append(context)))
 
     priv_id = __import__("uuid").uuid4()
     db_session.execute(
@@ -457,11 +437,6 @@ def test_delete_user_cascades_privates_but_spares_org_docs(client, db_session, t
     )
     assert r.status_code == 200, r.text
     assert r.json()["private_documents"] == 1
-    assert deleted_vectors == [str(priv_id)]
-    # P5.3: the acting admin's context crossed the seam
-    from app.services.access import AccessContext
-
-    assert deleted_contexts == [AccessContext(uid(db_session, "cascader-admin"))]
     assert db_session.execute(
         select(func.count()).select_from(Document).where(Document.id == priv_id)
     ).scalar_one() == 0  # private row cascaded
@@ -490,17 +465,9 @@ def test_delete_me_self_service(client, db_session, tmp_path, monkeypatch):
     r = client.delete("/api/me", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 422
 
-    # P5.3: the purge carries the USER'S OWN context — patch the seam
-    # module path (auth.py imports inside the function, so the earlier
-    # admin_module patch here never intercepted this route)
-    captured = {}
-    from app.services.access import AccessContext
-
-    def fake_vectors(doc_id, *, context=None):
-        captured["doc_id"] = doc_id
-        captured["context"] = context
-
-    monkeypatch.setattr("app.rag.vectorstore.delete_document_vectors", fake_vectors)
+    # P7 (declared): the per-document vector-delete context spy is gone
+    # with the §A9.1 machinery — the chunk-cascade proof for the
+    # user-row delete lives in tests/test_a91_cascade.py.
     me_id = uid(db_session, "self-nuker")
     db_session.execute(
         Document.__table__.insert().values(
@@ -514,7 +481,6 @@ def test_delete_me_self_service(client, db_session, tmp_path, monkeypatch):
         "/api/me?confirm=true", headers={"X-CSRF-Token": csrf}
     )
     assert r.status_code == 200
-    assert captured["context"] == AccessContext(me_id)
     # login is gone
     r = client.post(
         "/api/auth/login", json={"username": "self-nuker", "password": PASSWORD}

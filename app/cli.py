@@ -11,7 +11,6 @@ an audit event. There is no default password anywhere (§A5).
 from pathlib import Path
 
 import click
-import functools
 import os
 
 from app.core.config import get_settings
@@ -325,21 +324,6 @@ def backfill_chunks_command(dry_run: bool) -> None:
     )
 
 
-@cli.command("documents-retry-deleting")
-def documents_retry_deleting() -> None:
-    """Sweep (§A9.1): resume documents stuck in 'deleting' (Pinecone outage)."""
-    from app.rag.vectorstore import delete_document_vectors
-    from app.services import documents as docs_service
-
-    db = _session()
-    try:
-        completed = docs_service.retry_stuck_deletes(
-            db, functools.partial(delete_document_vectors, context=ORG_ONLY))
-        click.echo(f"Completed {completed} stuck deletion(s).")
-    finally:
-        db.close()
-
-
 @cli.command("uploads-sweep-stale")
 def uploads_sweep_stale() -> None:
     """Sweep (§A5.2): mark stale 'pending' uploads 'failed' so they stop
@@ -360,13 +344,12 @@ def uploads_sweep_stale() -> None:
 @cli.command("delete-document")
 @click.argument("document_id")
 def delete_document(document_id: str) -> None:
-    """Operator deletion of ONE document (§A9.1): vectors first, then the
-    row + stored file. IDEMPOTENT — an unknown or already-deleted id is a
-    successful no-op; a Pinecone outage leaves the row 'deleting' for
-    documents-retry-deleting. Audited (document_deleted, CLI actor None)."""
+    """Operator deletion of ONE document (§A9.1 since P7): ONE transaction
+    — row + audit, chunks cascade, stored file removed. IDEMPOTENT — an
+    unknown or already-deleted id is a successful no-op. Audited
+    (document_deleted, CLI actor None)."""
     from uuid import UUID as UUIDType
 
-    from app.rag.vectorstore import delete_document_vectors
     from app.services import documents as docs_service
 
     try:
@@ -379,12 +362,9 @@ def delete_document(document_id: str) -> None:
         if doc is None:
             click.echo(f"No document {doc_uuid} — nothing to do.")
             return
-        docs_service.begin_delete(db, doc)
-        db.commit()  # TX1: visible 'deleting' before any vector work
-        delete_document_vectors(str(doc.id), context=ORG_ONLY)  # idempotent, outside TX
-        docs_service.complete_delete(db, doc.id, actor_user_id=None)
-        db.commit()  # TX2: row + audit + stored file
-        click.echo(f"Deleted document {doc_uuid} (vectors, row, stored file).")
+        docs_service.delete_document(db, doc, actor_user_id=None)
+        db.commit()
+        click.echo(f"Deleted document {doc_uuid} (row, chunks, stored file).")
     finally:
         db.close()
 

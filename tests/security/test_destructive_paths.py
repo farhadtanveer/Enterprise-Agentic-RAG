@@ -6,7 +6,7 @@ SINGLE FILE whose resolved path is inside the configured upload_dir — never
 a directory, never a path that resolves outside it (symlinks included).
 
 Findings encoded here:
-- FAILING  test_complete_delete_must_not_follow_symlink_out_of_doc_dir —
+- FAILING  test_delete_document_must_not_follow_symlink_out_of_doc_dir —
   complete_delete resolves() a storage_path symlink and unlinks whatever it
   points at; a symlink that lands on ANOTHER file under upload_dir is
   accepted by the guard, deleting the wrong file.
@@ -55,10 +55,10 @@ def upload(client, tmp_path, name, content=b"hello world"):
         )
 
 
-# --- complete_delete -------------------------------------------------------------
+# --- delete_document (the P7 one-transaction delete; same F1 file rules) ---------
 
 
-def test_complete_delete_must_not_follow_symlink_out_of_doc_dir(
+def test_delete_document_must_not_follow_symlink_out_of_doc_dir(
     db_session, tmp_path, monkeypatch
 ):
     """HOLE (fails today): the resolved-path guard accepts any target under
@@ -85,25 +85,25 @@ def test_complete_delete_must_not_follow_symlink_out_of_doc_dir(
     )
     db_session.commit()
 
-    docs_service.complete_delete(db_session, doc.id)
+    docs_service.delete_document(db_session, doc)
     db_session.commit()
 
     # DESIRED: the symlinked-to victim file must survive a delete that was
     # authorized for doc-a only.
     assert victim_file.exists(), (
-        "complete_delete followed a symlink out of the document's own "
+        "delete_document followed a symlink out of the document's own "
         "directory and deleted another document's file"
     )
 
 
-def test_complete_delete_refuses_directory_and_root_paths(
+def test_delete_document_refuses_directory_and_root_paths(
     db_session, tmp_path, monkeypatch, caplog
 ):
     """Pin (correct today): storage_path pointing at a DIRECTORY (the
     per-doc dir, or upload_dir itself) never deletes the directory — the
     guard's is_file() check refuses it. Regression guard for the incident
-    rule; complete_delete is not reachable from any API yet (B6), but the
-    sweep CLI uses it."""
+    rule; the sweep CLI used it; since the P7 collapse delete_document is the
+    ONE-transaction service and remove_stored_file remains its only file path."""
     monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path / "uploads"))
     root = tmp_path / "uploads"
     doc_dir = root / "doc-1"
@@ -117,13 +117,13 @@ def test_complete_delete_refuses_directory_and_root_paths(
         )
         db_session.commit()
         with caplog.at_level(logging.ERROR):
-            docs_service.complete_delete(db_session, doc.id)
+            docs_service.delete_document(db_session, doc)
             db_session.commit()
         assert doc_dir.exists(), f"directory deleted via storage_path={dangerous!r}"
         assert (doc_dir / "keep.txt").exists()
 
 
-def test_complete_delete_refuses_traversal_and_unc_paths(
+def test_delete_document_refuses_traversal_and_unc_paths(
     db_session, tmp_path, monkeypatch
 ):
     """Pin (correct today): traversal (..), absolute, drive-letter and UNC
@@ -146,7 +146,7 @@ def test_complete_delete_refuses_traversal_and_unc_paths(
             storage_path=dangerous, checksum="b" * 64, size_bytes=1, mime_suffix=".txt",
         )
         db_session.commit()
-        docs_service.complete_delete(db_session, doc.id)
+        docs_service.delete_document(db_session, doc)
         db_session.commit()
         assert docs_service.get_document(db_session, doc.id) is None  # row went
     assert outside.exists()
@@ -190,7 +190,7 @@ def test_ingest_traversal_filename_is_sanitized(db_session, tmp_path, monkeypatc
     assert not (tmp_path.parent / "evil.txt").exists()
 
 
-def test_complete_delete_refuses_symlinked_intermediate_directory(
+def test_delete_document_refuses_symlinked_intermediate_directory(
     db_session, tmp_path, monkeypatch
 ):
     """F1 companion to the final-component symlink hole: a symlinked
@@ -217,11 +217,11 @@ def test_complete_delete_refuses_symlinked_intermediate_directory(
     )
     db_session.commit()
 
-    docs_service.complete_delete(db_session, doc.id)
+    docs_service.delete_document(db_session, doc)
     db_session.commit()
 
     assert victim_file.exists(), (
-        "complete_delete followed a symlinked INTERMEDIATE directory and "
+        "delete_document followed a symlinked INTERMEDIATE directory and "
         "deleted another document's file"
     )
 

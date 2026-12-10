@@ -1,15 +1,17 @@
-"""Document lifecycle: upload → index → (maybe) delete (§A7, §A9.1).
+"""Document lifecycle: upload → index → (maybe) delete (§A7; §A9.1 as
+rewritten at the P7 collapse).
 
 Upload: streamed to disk in chunks with a hard byte cap (MAX_UPLOAD_MB →
 413) so an oversized or lying-Content-Length body can't exhaust memory.
 Checksum (sha256) computed while streaming; files live under
 uploads/<doc_id>/<display_name> — no more filename collisions.
 
-Delete consistency (§A9.1): vectors first, DB rows last. TX1 marks the row
-'deleting'; the (idempotent, retryable) Pinecone delete-by-doc_id runs
-outside any transaction; TX2 removes the row + files. A Pinecone outage
-leaves the row in 'deleting' for the sweep (manual CLI; startup hook when
-B6 wires the delete endpoints).
+Delete (§A9.1 since P7): ONE transaction — the documents row is deleted,
+the chunks cascade through the document_chunks FK (migration 0006), and
+the stored file is removed under the F1 rules (delete_document). The
+Pinecone-era "vectors first, rows last" protocol — TX1 'deleting', the
+external idempotent delete, TX2, the stuck-deletes sweep — is history:
+the second system it tolerated is gone (docs/pgvector-design.md §8.4).
 """
 import hashlib
 import logging
@@ -202,10 +204,28 @@ def save_upload_stream(
     return dest, size, digest.hexdigest()
 
 
-def begin_delete(db: DBSession, doc: Document) -> None:
-    """TX1: mark 'deleting' (row stays queryable, hidden from listings)."""
-    doc.status = "deleting"
+def delete_document(db: DBSession, doc: Document, *, actor_user_id=None) -> None:
+    """ONE-transaction deletion (§A9.1 collapsed at P7, design §8.4): the
+    documents row goes, the chunks go by the document_chunks FK CASCADE
+    (migration 0006 — it runs as the table owner and bypasses row
+    security, so no RLS actor is needed on this path; that is why admin
+    delete-ANY of GROUP documents works where the old vectors-first step
+    was RLS-denied), and the stored file is removed under the F1 rules.
+    The caller commits. Audit: one content-free document_deleted event.
+
+    The Pinecone-era protocol this replaces — TX1 'deleting', the
+    idempotent external vector delete, TX2, and the retry sweep — exists
+    only in history: "vectors first, rows last" was the ordering
+    principle for a delete across two systems; there is one system now."""
+    doc_id, scope, checksum, storage_path = doc.id, doc.scope, doc.checksum, doc.storage_path
+    db.delete(doc)
+    record_event(
+        db, "document_deleted", actor_user_id=actor_user_id,
+        object_type="document", object_id=doc_id, outcome="ok",
+        details={"scope": scope, "checksum": checksum},
+    )
     db.flush()
+    remove_stored_file(storage_path)
 
 
 def remove_stored_file(storage_path: str | None) -> bool:
@@ -263,39 +283,6 @@ def private_documents_of(db: DBSession, user_id) -> list[Document]:
             )
         ).scalars().all()
     )
-
-
-def complete_delete(db: DBSession, doc_id: UUID, *, actor_user_id=None) -> None:
-    """TX2: vectors are already gone — remove the row and the stored file."""
-    doc = db.get(Document, doc_id)
-    if doc is not None:
-        db.delete(doc)
-        record_event(
-            db, "document_deleted", actor_user_id=actor_user_id,
-            object_type="document", object_id=doc_id, outcome="ok",
-            details={"scope": doc.scope, "checksum": doc.checksum},
-        )
-        db.flush()
-        remove_stored_file(doc.storage_path)
-
-
-def list_stuck_deletes(db: DBSession) -> list[Document]:
-    return list(
-        db.execute(select(Document).where(Document.status == "deleting")).scalars().all()
-    )
-
-
-def retry_stuck_deletes(db: DBSession, delete_vectors, *, actor_user_id=None) -> int:
-    """Sweep (§A9.1): resume rows stuck in 'deleting' — the failure mode is
-    a Pinecone outage and the retry is the same idempotent delete-by-doc_id.
-    Returns the number of documents completed."""
-    completed = 0
-    for doc in list_stuck_deletes(db):
-        delete_vectors(str(doc.id))  # idempotent; raises through on outage
-        complete_delete(db, doc.id, actor_user_id=actor_user_id)
-        completed += 1
-    db.commit()
-    return completed
 
 
 def sweep_stale_pending(db: DBSession, *, actor_user_id=None) -> int:
