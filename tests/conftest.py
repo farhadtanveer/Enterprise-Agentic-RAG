@@ -48,6 +48,22 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+
+@pytest.fixture(autouse=True)
+def _hermetic_upload_dir(monkeypatch, tmp_path):
+    """P6 (CI-replica find, 2026-12-07): ANY test that let storage write
+    through the settings default dropped real files into the repo-relative
+    uploads/ — operator data on dev machines, and on CI the dir existed
+    only because EARLIER tests had polluted it, which broke the
+    golden-corpus gates (they must see uploads/ absent in a clean
+    checkout). Pin the default to tmp_path for EVERY test; tests that
+    need their own location overwrite this afterwards (autouse fixtures
+    instantiate before explicitly requested ones, so the later
+    monkeypatch wins), and their pins stay authoritative."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "upload_dir", str(tmp_path / "uploads"))
+
 from app.core.db import Base
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")

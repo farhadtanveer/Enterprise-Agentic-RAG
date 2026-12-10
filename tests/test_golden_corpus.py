@@ -17,6 +17,8 @@ docs/evidence/pgvector-p6-evidence.md).
 import json
 from pathlib import Path
 
+import pytest
+
 GOLDEN_DIR = Path(__file__).resolve().parents[1] / "scripts" / "eval" / "pgvector_golden"
 CORPUS_DIR = GOLDEN_DIR / "corpus"
 SAMPLE_DOCS = {"company_it_handbook.md", "service_desk_runbook.md"}

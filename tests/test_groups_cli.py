@@ -156,7 +156,9 @@ def test_cli_create_group_add_remove(db_session, cli_runner):
 
 def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tmp_path, monkeypatch):
     """The CLI ingest path hits the real vector store — faked here; the fake
-    asserts the STRICTLY prefixed group:<id> token reaches the metadata."""
+    asserts the STRICTLY prefixed group:<id> token reaches the metadata.
+    (Storage stays hermetic via conftest's _hermetic_upload_dir — the CLI's
+    settings.upload_dir write lands in tmp_path, never the repo default.)"""
     from app.rag import vectorstore as vs
 
     _user(db_session, "ig-member")
