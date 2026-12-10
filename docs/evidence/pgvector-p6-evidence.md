@@ -192,3 +192,14 @@ degenerating to the documents-row CASCADE, legacy /api/chat+/api/ingest
 removal at B9. Not in P6 (by the task file): the §4 synthetic 100k
 benchmark (only if Farhad wants it before P9), hybrid (P9), any parity
 run (optional), ANY Pinecone interaction (DECISION 2).
+
+## CI record (GitHub Actions, backend/multi-user)
+
+| Commit | Run | Result |
+|---|---|---|
+| `0c2f0f1` (P6.1) | 47834626601 | test/sast/audit success |
+| `cdd5ff7` (P6.2) | 47836038491 | test FAILURE (the CI-replica uploads/ problem) |
+| `b451d37` (P6.2 fix attempt) | 47837111533 | test FAILURE (same root cause — pollution un-skipped the check) |
+| `af85377` (hermetic upload_dir) | 48512832259 | test/sast/audit success |
+| `455ef69` (P6.3) | 48515400233 | test/sast/audit success |
+| `7c09725` (P6.4) | 48516415250 | test/sast/audit success |
