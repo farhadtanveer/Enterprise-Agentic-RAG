@@ -803,3 +803,34 @@ ledger closure, the mutation report). **P10 (Pinecone removal — DECISION
 #4: immediately after P7) starts ONLY on his go**; P8 (copy/replace +
 orphan CLI, M-V8/M-V9) and P9 (hybrid) follow per his sequencing. The
 rollback window (flip the default back) closes at P10 by design.
+
+## 2026-12-10 — P7 CUTOVER APPROVED by Farhad; P10 STARTED (task file draft — docs only)
+
+- Farhad passed the §12.3 checkpoint (534/3 green, all 7 verify scripts
+  live green on pgvector, 7/7 RLS mutations killed, zero Pinecone
+  writes) and ordered **P10 (complete Pinecone removal)** per DECISION
+  #4, with an explicit instruction: the EXTERNAL Pinecone index disposal
+  (rag-v2 / enterprise-agentic-rag) is OPERATOR-OWNED — he deletes or
+  ignores the project himself; the repo must end with ZERO Pinecone
+  code/keys/API calls.
+- Commit (this one): docs/tasks/pgvector-p10.md — the removal surface
+  surveyed by grep (app: vector_backend adapter + factory,
+  vectorstore's Pinecone bodies, retrieval.py WHOLE (ORG_ONLY_FILTER),
+  five settings; deps: pinecone + 2 plugins + langchain-pinecone;
+  tests: the fake-index scheme tests + Pinecone contract leg + the
+  P7.1 opt-ins DIE WITH THEIR SUBJECTS — the pgvector contract/RLS
+  suite untouched; scripts: b3's read-only rag-v2 probe + the golden
+  wrapper's vestigial blank-guard; docs + CLAUDE.md Pinecone rules).
+  Four sub-steps P10.1–P10.4, suite green after every commit, removals
+  DECLARED not weakened. ONE DECISION FOR FARHAD: keep `add_documents`
+  as a thin PgVectorStore forwarder (3 route callers + ~15 offline
+  patch points — zero churn), delete `delete_document_vectors` (no
+  production callers). Plus a NEW permanent guard: tests/test_no_pinecone.py.
+
+## EXACT NEXT STEP
+
+**STOP — present the P10 plan to Farhad for review.** NO application
+code until he approves docs/tasks/pgvector-p10.md (and answers the
+forwarder DECISION). Then P10.0 probes → P10.1 adapter/dispatcher death
+→ P10.2 retrieval.py + dependencies + audit re-run → P10.3 docs/scripts
+sweep + the no-pinecone grep gate → P10.4 evidence + PROGRESS + STOP.
