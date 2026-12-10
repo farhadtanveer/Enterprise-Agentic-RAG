@@ -717,3 +717,39 @@ reconciliation) starts ONLY on his go — one phase per commit with the
 §12.3 checkpoints. The P6/P7 reconciliation ledger in
 docs/evidence/pgvector-p6-evidence.md lists exactly what stays open.
 Watch CI on the P6.4 commit; update the evidence §CI on confirmation.
+
+## 2026-12-10 — P7 STARTED: Farhad's go + task file draft (docs only)
+
+- Farhad reviewed the P6 golden report and issued his P7 decisions
+  (recorded in the task file header): (1) P7 approved — flip the
+  `vector_store` default to pgvector (pinecone selectable until P10),
+  remove the §A9.1 two-system machinery for the ON DELETE CASCADE, and
+  reconcile the P5/P6 ledger paths; (2) the 800 root-owned uploads/
+  entries + the 2 dev dead rows stay untouched during P7 (separate
+  operator session). Golden gate PASS 23/23 accepted as meeting
+  DECISION #10 in full.
+- Commit (this one): docs/tasks/pgvector-p7.md — P7.0 reality probes,
+  P7.1 the flip (declared contract changes + mandatory CI-mode suite
+  run, H4 lesson), P7.2 the §A9.1 collapse (tests-first CASCADE proofs,
+  migration 0009 drops 'deleting' from ck_documents_status, one-
+  transaction delete_document, the five caller sites enumerated,
+  backend-design §A9.1 rewrite), P7.3 actorless write reconciliation
+  (owner-factory operator CLIs per §5.3/DECISION #2; legacy /api/ingest
+  actor per DECISION FOR FARHAD #2), P7.4 verify-script reconciliation
+  + live runs (7 scripts; per-script LLM/embedding budget disclosed),
+  P7.5 the consolidated RLS mutation pass (M-V1–V7 in P7 with a
+  per-mutant throwaway DB for the SQL mutants; M-V8/M-V9 explicitly P8;
+  M-V10 already killed in P6), P7.6 evidence + ledger-closure table +
+  STOP for the "Farhad approves cutover" checkpoint. FIVE DECISIONS FOR
+  FARHAD require answers before code: 0009 approval, legacy-ingest
+  actor, mutation placement confirmation, script breadth, P10
+  sequencing.
+
+## EXACT NEXT STEP
+
+**STOP — present the P7 plan to Farhad for review.** NO application
+code until he answers the five decisions in docs/tasks/pgvector-p7.md.
+Then P7.0 probes → P7.1 flip → P7.2 §A9.1 collapse → P7.3 actorless
+reconciliation → P7.4 scripts+live → P7.5 mutations → P7.6 evidence,
+one commit per step, STOP again at the "Farhad approves cutover"
+checkpoint.
