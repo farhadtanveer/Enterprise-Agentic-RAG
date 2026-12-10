@@ -37,10 +37,12 @@ os.environ["MAX_UPLOAD_MB"] = "25"
 os.environ["MAX_MESSAGE_LENGTH"] = "3000"
 os.environ["MAX_MESSAGES_PER_CONVERSATION"] = "200"
 os.environ["MAX_CONVERSATIONS_PER_USER"] = "100"
-# pgvector P3 pins (code defaults): the transitional backend selector and
-# the column dimension (migration 0006's literal) — the contract suite
-# asserts BOTH, so a developer .env must never move them.
-os.environ["VECTOR_STORE"] = "pinecone"
+# pgvector pins: the column dimension (migration 0006's literal) and —
+# since the P7 cutover flip — the backend selector's shipped default
+# (pinecone stays selectable as the §8.3 rollback window until P10, but
+# the SUITE runs what production runs). The contract suite asserts BOTH,
+# so a developer .env must never move them.
+os.environ["VECTOR_STORE"] = "pgvector"
 os.environ["EMBEDDING_DIMENSIONS"] = "1536"
 # P6.3: the golden-gate tests lean on top_k (the DECISION #10 pass rule is
 # "expected doc IN top-k"; their deterministic worlds seed ≤ top_k visible

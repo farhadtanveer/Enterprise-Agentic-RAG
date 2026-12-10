@@ -4,7 +4,7 @@ An IT support copilot that answers from a private company knowledge base first, 
 
 Instead of the usual retrieve-and-hope RAG loop, every step here is deliberate: an LLM routes the question, grades whatever the retriever returns, and falls back to a Tavily web search only if the internal docs fall short. If nothing pans out, it says so and points you to the help desk instead of making something up.
 
-Built with FastAPI, LangGraph, Pinecone, and OpenAI, with a small vanilla JS chat UI that shows the agent's full decision trace.
+Built with FastAPI, LangGraph, PostgreSQL + pgvector (the default vector store since the P7 cutover; Pinecone stays selectable as the rollback window until P10), and OpenAI, with a small vanilla JS chat UI that shows the agent's full decision trace.
 
 ## What makes it "agentic"
 
@@ -43,7 +43,7 @@ The whole thing is defined in `app/rag/workflow.py` — nodes are plain function
 
 ## Setup
 
-You'll need Python 3.13, Docker (for the Postgres dev database), and API keys for OpenAI, Pinecone, and Tavily.
+You'll need Python 3.13, Docker (for the Postgres dev database), and API keys for OpenAI and Tavily. A Pinecone key is only needed if you run the rollback backend (`VECTOR_STORE=pinecone`, available until P10).
 
 ```bash
 git clone <your-repo-url>
@@ -81,7 +81,7 @@ Load the sample knowledge base (operator CLI; the standalone
 docker compose run --rm app python -m app.cli ingest-org /app/data/sample_kb
 ```
 
-This reads every supported file in `data/sample_kb/` (a couple of fictional "NovaRetail" IT docs), chunks it, and pushes it to Pinecone as ORG documents (readable by everyone). The index is created automatically if it doesn't exist yet.
+This reads every supported file in `data/sample_kb/` (a couple of fictional "NovaRetail" IT docs), chunks it, and indexes it as ORG documents (readable by everyone) in the configured vector store — Postgres + pgvector by default.
 
 Then run it:
 
@@ -98,11 +98,12 @@ All settings live in `app/core/config.py` and can be overridden via `.env`:
 | Variable                      | Required         | Default                                    | What it does                                                                                                                                                                               |
 | ----------------------------- | ---------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `OPENAI_API_KEY`              | yes              | —                                          | Powers the LLM (routing, grading, answering) and embeddings                                                                                                                                |
-| `PINECONE_API_KEY`            | yes              | —                                          | Vector store for the private KB                                                                                                                                                            |
+| `VECTOR_STORE`                | no               | `pgvector` (P7 cutover)                    | `pinecone` = the rollback backend until P10 (needs `PINECONE_*` keys)                                                                                                                      |
+| `PINECONE_API_KEY`            | rollback only    | —                                          | Vector store for the private KB when `VECTOR_STORE=pinecone`                                                                |
 | `TAVILY_API_KEY`              | for web fallback | —                                          | Web search when KB evidence is weak                                                                                                                                                        |
 | `ADMIN_API_KEY`               | recommended      | `change-me`                                | Required by `POST /api/ingest`                                                                                                                                                             |
 | `OPENAI_MODEL`                | no               | `gpt-4o-mini`                              | Chat model                                                                                                                                                                                 |
-| `EMBEDDING_MODEL`             | no               | `text-embedding-3-small`                   | Dimension map lives in `app/rag/vectorstore.py`                                                                                                                                            |
+| `EMBEDDING_MODEL`             | no               | `text-embedding-3-small`                   | Dimension map lives in `app/rag/vectorstore.py`; a dimension change on pgvector needs the §7 dual-column procedure (design docs/pgvector-design.md)                                        |
 | `PINECONE_INDEX_NAME`         | no               | `enterprise-agentic-rag`                   | Index is auto-created                                                                                                                                                                      |
 | `PINECONE_NAMESPACE`          | no               | `rag-v2` (since B4; legacy `enterprise-agentic-rag` is read-only until operator cleanup) |                                                                                                                                                            |
 | `TOP_K`                       | no               | `4`                                        | Chunks fetched per retrieval                                                                                                                                                               |
@@ -159,7 +160,8 @@ The chat response includes the `answer`, which `source_used` produced it, the fu
 │   ├── rag/
 │   │   ├── state.py           # shared graph state + structured output schemas
 │   │   ├── workflow.py        # the LangGraph graph — nodes and routing
-│   │   └── vectorstore.py     # Pinecone index, embeddings, retriever
+│   │   ├── vector_backend.py # the VectorStore seam: PgVectorStore (default) + Pinecone adapter (until P10)
+│   │   └── vectorstore.py    # embeddings + the legacy Pinecone index functions (dies at P10)
 │   └── services/
 │       ├── audit_events.py    # content-free audit events (counts, ids, durations)
 │       └── ingestion.py       # load + chunk PDF / TXT / MD / DOCX
@@ -171,7 +173,7 @@ The chat response includes the `answer`, which `source_used` produced it, the fu
 
 ## Things worth knowing
 
-- **Changing `EMBEDDING_MODEL`** to a model with a different dimension deletes and recreates the Pinecone index — your vectors go with it. Re-run ingestion afterward.
+- **Changing `EMBEDDING_MODEL`** to a model with a different dimension is a §7 dual-column procedure on pgvector (the `document_chunks` column is dimension-LOCKED at 1536 — the store refuses a silent drift); on the rollback Pinecone backend it deletes and recreates the index. Never a silent switch.
 - **Chats are audited content-lessly.** Since B5, no question/trace text is stored anywhere outside your own conversation rows; `audit_events` records counts, durations and ids only. (The old SQLite `data/audit.db` writer was removed in B5.)
 - **The sample docs are fictional.** Swap in real company documents via the "+ Add Company Document" button or `POST /api/ingest`.
 - Chunking is `RecursiveCharacterTextSplitter` at 900 chars with 120 overlap — tweak it in `app/services/ingestion.py` if your docs need different treatment.

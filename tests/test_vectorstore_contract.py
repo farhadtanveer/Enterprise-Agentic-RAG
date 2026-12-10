@@ -479,17 +479,19 @@ def test_pgvector_refuses_chunks_for_unknown_documents(store, backend, world):
 
 def test_vector_store_setting_selects_the_adapter(monkeypatch):
     """DECISION #4: the transitional selector is load-bearing — the factory
-    honors it, defaults to pinecone, and fails FAST on an unknown value."""
+    honors it, defaults to pgvector (the P7 cutover flip; pinecone stays
+    selectable as the §8.3 rollback window until P10), and fails FAST on
+    an unknown value."""
     from app.core.config import get_settings
     from app.rag import vector_backend
 
-    assert get_settings().vector_store == "pinecone"  # the shipped default
-    assert isinstance(
-        vector_backend.get_vector_store_backend(), vector_backend.PineconeVectorStoreAdapter
-    )
-    monkeypatch.setattr(get_settings(), "vector_store", "pgvector")
+    assert get_settings().vector_store == "pgvector"  # the shipped default (P7)
     assert isinstance(
         vector_backend.get_vector_store_backend(), vector_backend.PgVectorStore
+    )
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
+    assert isinstance(
+        vector_backend.get_vector_store_backend(), vector_backend.PineconeVectorStoreAdapter
     )
     monkeypatch.setattr(get_settings(), "vector_store", "qdrant")
     with pytest.raises(ValueError, match="vector_store"):

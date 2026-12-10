@@ -259,12 +259,21 @@ def test_full_chat_path_group_isolation(db_session, client, monkeypatch,
     is stubbed (route kb, grade good); the store is the fake index.
 
     P5: the audiences are derived at SEARCH time by the adapter's own
-    session — bound to the test engine here (module-level get_sessionmaker)."""
+    session — bound to the test engine here (module-level get_sessionmaker).
+
+    P7 (declared): this gate pins the PINECONE ADAPTER's full-chat-path
+    ACL through the fake index — the §8.3 rollback backend until P10 —
+    so the dispatch opts into pinecone explicitly. The pgvector product
+    path's audience matrix is pinned by the contract suite and
+    tests/test_golden_gate.py's real-pgvector leg."""
+    from app.core.config import get_settings
+
     from app.rag import vector_backend
     from app.rag import vectorstore as vs
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
 
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
     a = _user(db_session, "iso-a")
     b = _user(db_session, "iso-b")
     g1 = _group(db_session, "iso-g1", id=UUID(G1_ID))

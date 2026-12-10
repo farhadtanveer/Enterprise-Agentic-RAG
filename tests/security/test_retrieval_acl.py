@@ -145,12 +145,21 @@ def test_user_b_full_chat_path_never_sees_a_private_chunks(
 
     P5 (declared): the spy receives the ACCESS CONTEXT (§2.3); the exact
     audience rendering it produces is pinned through the adapter — the
-    same set the old $in pin asserted."""
+    same set the old $in pin asserted.
+
+    P7 (declared): pins the PINECONE ADAPTER (the §8.3 rollback backend
+    until P10) — the fake index IS the Pinecone behavior under test, so
+    the dispatch opts into pinecone explicitly; the pgvector product
+    path's chat-path isolation is pinned by the contract suite and
+    tests/test_golden_gate.py's real-pgvector leg."""
+    from app.core.config import get_settings
+
     from app.rag import vector_backend
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
     from app.services.access import AccessContext
 
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
     vectors, _owner_a = seed_vectors()
     fake = FakeStore(FakeIndex(vectors))
     monkeypatch.setattr(vs, "get_vectorstore", lambda: fake)
@@ -319,7 +328,17 @@ def test_delete_by_doc_id_scope_cannot_touch_other_documents(monkeypatch):
     """Delete-vs-re-ingest: deleting doc-a's vectors (by doc_id filter)
     leaves doc-b's IDENTICAL-content chunks intact even when both were
     ingested from the same file bytes; a re-ingested doc gets a fresh id so
-    the old delete can never match it."""
+    the old delete can never match it.
+
+    P7 (declared): pins the PINECONE ADAPTER's delete-by-doc_id through
+    the fake index (the rollback backend until P10) — the dispatcher is
+    opted into pinecone explicitly; on the pgvector default the delete is
+    scoped by the document_id PRIMARY KEY (delete-by-document_id can
+    never touch another document — the contract suite's delete
+    idempotence leg)."""
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
     vectors, _ = seed_vectors()
     index = FakeIndex(dict(vectors))
     # doc-b re-ingested same content, new doc id

@@ -126,15 +126,17 @@ Loopback-only, never bare `5433:5432` (LAN exposure). Expect slowness on
 this Docker Desktop build (the relay stall described above); `docker compose
 down && up` afterwards to restore the no-publish posture.
 
-## Pinecone and the suite (updated A5.4)
+## Pinecone and the suite (updated A5.4; P7 cutover note)
 
-The offline suite NEVER touches Pinecone: conftest pins
+Since the P7 cutover the PRODUCT default backend is pgvector — the suite
+runs what production runs (conftest pins `VECTOR_STORE=pgvector`), and
+the Pinecone adapter survives only as the §8.3 rollback window until
+P10. The offline suite NEVER touches Pinecone: conftest pins
 `PINECONE_API_KEY=""` (any accidental real call raises) and
 `PINECONE_NAMESPACE=multi-user-test` as a belt over the namespace rule —
 CI never has keys. Live Pinecone work happens ONLY through
-`scripts/verify/*.sh`, which write to a UNIQUE PER-RUN namespace
-(`multi-user-test-<stamp>-<rand>`; the old shared `multi-user-test` pin
-plus the removed `PINECONE_TEST_NAMESPACE` setting went out with the H7
-settings audit — see docs/tasks/g2.md A5.4 for why per-run namespaces
-are mandatory now). rag-v2 and the legacy namespace are only ever READ
+`scripts/verify/*.sh` (until P7 rewrote them to probe
+`document_chunks` rows locally; their remaining Pinecone steps are
+read-only rag-v2/legacy exact-id guards proving the rollback mirror
+stayed untouched). rag-v2 and the legacy namespace are only ever READ
 (by exact ids / stats) to prove they stayed untouched.

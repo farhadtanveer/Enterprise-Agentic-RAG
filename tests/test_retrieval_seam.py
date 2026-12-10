@@ -249,14 +249,23 @@ def test_state_carries_access_context_not_a_filter_dict():
 def test_search_session_is_short_lived_and_released(db_session, monkeypatch):
     """A user-context search opens EXACTLY ONE short session (the audiences
     read), closes it BEFORE the retriever runs, and holds NOTHING across a
-    SLOW search or after ask() — the §2.3/§A8 discipline at the seam."""
+    SLOW search or after ask() — the §2.3/§A8 discipline at the seam.
+
+    P7 (declared): this gate pins the PINECONE ADAPTER's discipline (the
+    §8.3 rollback backend until P10) — the fake store IS the Pinecone
+    behavior under test, so the dispatch opts into pinecone explicitly.
+    The pgvector product path's discipline is pinned by
+    test_pgvector_default_ask_holds_nothing_across_the_graph below."""
     from tests.conftest import TEST_DATABASE_URL
+
+    from app.core.config import get_settings
 
     from app.rag import vector_backend
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
     from tests.test_vectorstore_contract import _FakeStore
 
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
     real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)
     counts = {"opens": 0, "outstanding": 0, "peak": 0, "at_retriever": None}
 
@@ -339,14 +348,23 @@ def test_search_session_is_short_lived_and_released(db_session, monkeypatch):
 
 
 def test_org_only_search_opens_zero_sessions(db_session, monkeypatch):
-    """ORG_ONLY needs no DB at all (D8) — the seam must not open a session."""
+    """ORG_ONLY needs no DB at all (D8) — the seam must not open a session.
+
+    P7 (declared): pins the PINECONE ADAPTER's ORG_ONLY shortcut (the
+    rollback backend until P10) — its static ORG_ONLY_FILTER needs no
+    resolver session. On the pgvector default the KNN query itself needs
+    ONE session (the audience derivation lives IN the search SQL), which
+    the new default-path gate pins below."""
     from tests.conftest import TEST_DATABASE_URL
+
+    from app.core.config import get_settings
 
     from app.rag import vector_backend
     from app.rag import workflow as wf
     from app.rag.state import EvidenceGrade, RouteDecision
     from tests.test_vectorstore_contract import _FakeStore
 
+    monkeypatch.setattr(get_settings(), "vector_store", "pinecone")
     real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)
     counts = {"opens": 0}
 
@@ -386,6 +404,119 @@ def test_org_only_search_opens_zero_sessions(db_session, monkeypatch):
     monkeypatch.setattr(wf, "llm", lambda: FakeLLM())
     wf.ask("q", access_context=ORG_ONLY)
     assert counts["opens"] == 0, "ORG_ONLY must not touch the database"
+
+
+# --- P7: the DEFAULT backend's pool discipline at the seam -------------------
+
+
+def test_pgvector_default_ask_opens_one_short_session_and_holds_nothing(
+        db_session, joined_session_factory, monkeypatch):
+    """The P7 flip made pgvector the PRODUCT default — this gate pins the
+    §A8 discipline on THAT path (the pinecone-adapter gates above opted
+    out explicitly): ask() opens EXACTLY ONE short store session (the
+    audience derivation lives IN the search SQL, design §5 — there is no
+    separate resolver session), closes it before the graph continues,
+    and holds NOTHING after the run; the slow EMBEDDING — the model call
+    — happens with zero sessions open (the store embeds BEFORE opening
+    its session, §2.3)."""
+    import time
+    from uuid import uuid4
+
+    from tests.conftest import TEST_DATABASE_URL
+
+    from app.core.config import get_settings
+    from app.models.user import User
+    from app.rag import vector_backend
+    from app.rag import workflow as wf
+    from app.rag.state import EvidenceGrade, RouteDecision
+    from app.rag.vector_backend import PgVectorStore
+    from app.services.access import AccessContext, ORG_ONLY
+    from tests.test_vectorstore_contract import _HashEmbedder
+
+    admin = User(username=f"seam-admin-{uuid4().hex[:8]}", password_hash="x",
+                 role="admin", is_active=True)
+    # the manage policy JOINs documents (fail-closed: no chunks for a
+    # phantom document) and the search JOINs them too — the documents row
+    # comes first, exactly like the contract suite's world fixture.
+    from app.models.document import Document
+
+    doc = Document(scope="org", display_name="org.md",
+                   storage_path=f"uploads/{uuid4()}/x.md",
+                   checksum=uuid4().hex, size_bytes=10, status="indexed")
+    db_session.add_all([admin, doc])
+    db_session.commit()
+    # seed one ORG chunk on the test connection (the contract-suite
+    # seeding pattern); the searches below run under the REAL engine the
+    # store resolves by default.
+    PgVectorStore(session_factory=joined_session_factory,
+                  embedder=_HashEmbedder()).add_chunks(
+        [type("C", (), {"page_content": ORG_TEXT, "metadata": {}})()],
+        doc_id=doc.id, scope="org", owner_id=None, source_name="org.md",
+        group_id=None, context=AccessContext(user=admin.id))
+
+    counts = {"opens": 0, "outstanding": 0, "peak": 0, "during_embed": None}
+    real_factory = vector_backend.get_sessionmaker(TEST_DATABASE_URL)  # BEFORE the patch
+
+    class _CountingSession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def close(self):
+            counts["outstanding"] -= 1
+            return self._inner.close()
+
+    def counting_sessionmaker():
+        counts["opens"] += 1
+        counts["outstanding"] += 1
+        counts["peak"] = max(counts["peak"], counts["outstanding"])
+        return _CountingSession(real_factory())
+
+    def counting_get_sessionmaker(url=None):
+        return counting_sessionmaker
+
+    monkeypatch.setattr(vector_backend, "get_sessionmaker", counting_get_sessionmaker)
+
+    class _SlowHashEmbedder(_HashEmbedder):
+        def embed_query(self, text):
+            counts["during_embed"] = counts["outstanding"]
+            time.sleep(0.05)  # the model call nothing may be held across
+            return super().embed_query(text)
+
+    import app.rag.vectorstore as vs
+
+    monkeypatch.setattr(vs, "get_embeddings", lambda: _SlowHashEmbedder())
+
+    class FakeLLM:
+        def with_structured_output(self, schema, method=None):
+            class _S:
+                def invoke(self, prompt):
+                    if schema is RouteDecision:
+                        return RouteDecision(route="kb")
+                    return EvidenceGrade(grade="good")
+
+            return _S()
+
+        def invoke(self, prompt):
+            return type("R", (), {"content": "Answer."})()
+
+    monkeypatch.setattr(wf, "llm", lambda: FakeLLM())
+
+    out = wf.ask("q", access_context=AccessContext(user=admin.id))
+    assert out["source_used"] in ("private_kb", "direct", "kb")
+    assert any("org.md" in str(c) for c in out.get("citations", [])), (
+        "positive control: the default backend must retrieve the org chunk")
+    assert counts["during_embed"] == 0, "the model call ran with a session open"
+    assert counts["opens"] == 1, "exactly ONE store session per ask()"
+    assert counts["peak"] == 1, "never more than one concurrent seam session"
+    assert counts["outstanding"] == 0, "nothing held after ask()"
+
+    before = counts["opens"]
+    wf.ask("q", access_context=ORG_ONLY)
+    assert counts["opens"] - before == 1, "ORG_ONLY: one short search session"
+    assert counts["outstanding"] == 0, "nothing held after ask()"
 
 
 # --- P5 hotfix: the DEFAULT factory must yield Sessions (g1.sh live find) ---

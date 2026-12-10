@@ -24,12 +24,14 @@ class Settings(BaseSettings):
     pinecone_namespace: str = "rag-v2"
     # --- pgvector migration (docs/pgvector-design.md §2.2/§3; DECISIONS
     # #4/#7) ---
-    # Transitional backend selector (P3–P7): "pinecone" stays the default
-    # until the golden-question gate passes; "pgvector" switches the store
-    # (P7 cutover). The Pinecone adapter, this setting and the $in dict all
-    # die at P10 — a migration device with a mandated removal commit, not a
-    # permanent mode.
-    vector_store: str = "pinecone"
+    # Transitional backend selector (P7–P10): the P7 cutover flip made
+    # "pgvector" the default AFTER the golden-question gate passed
+    # (docs/evidence/pgvector-golden.md, 23/23); "pinecone" stays
+    # SELECTABLE as the §8.3 rollback window (flip back = this line). The
+    # Pinecone adapter, this setting and the $in dict all die at P10 — a
+    # migration device with a mandated removal commit, not a permanent
+    # mode.
+    vector_store: str = "pgvector"
     # The embedding dimension the document_chunks column was created with
     # (migration 0006 wrote the same literal; text-embedding-3-small,
     # DECISION #7). The PgVectorStore refuses to store or query a vector

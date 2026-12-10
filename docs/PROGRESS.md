@@ -753,3 +753,10 @@ Then P7.0 probes → P7.1 flip → P7.2 §A9.1 collapse → P7.3 actorless
 reconciliation → P7.4 scripts+live → P7.5 mutations → P7.6 evidence,
 one commit per step, STOP again at the "Farhad approves cutover"
 checkpoint.
+
+## 2026-12-10 — P7.1 DONE (the cutover flip: vector_store default → pgvector)
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P7.0 reality probes (read-only): dev rag at 0008, document_chunks 0 / documents 4, **status='deleting' rows 0** (0009 precondition met), rag-v2 = 5 / legacy = 27 by EXACT ids (read-only list+fetch; snapshot saved for the post-P7.4 compare), .env has NO VECTOR_STORE override | (this commit) | probe outputs in the P7 evidence (written at P7.6) |
+| P7.1 the flip: config.py default "pinecone" → **"pgvector"**; conftest H8 pin VECTOR_STORE=pgvector (the suite runs what production runs); contract-suite default-selection pin flipped (both branches + unknown-value refusal kept); the five default-path tests that flow through the fake Pinecone index OPT IN to `vector_store="pinecone"` (DECLARED, strength-preserving — they pin the §8.3 rollback adapter's ACL/pool discipline until P10, each docstring says why); NEW default-path pool gate `test_pgvector_default_ask_opens_one_short_session_and_holds_nothing` (§A8 on the PRODUCT path: user AND ORG_ONLY context, one short session per ask, nothing held across the slow embed or after, positive control cites the org chunk); docs sweep (README + .env.example + dev-testing.md — each rollback-window-marked) | (this commit) | The H4-mandated CI-mode-first run exposed EXACTLY the 5 enumerated RED (two seam pool gates, two ACL chat-path gates, one delete-scope gate — all patched `vs.get_vectorstore` fakes) → declared opt-ins + the new default gate → full suite **525 passed / 3 skipped** (524 + 1) in compose AND CI-mode. What the new gate caught in its own first run: a phantom-document doc_id is RLS-DENIED at chunk INSERT (the manage policy JOINs documents — fail-closed) → the test seeds a real documents row first, like the contract suite. |
