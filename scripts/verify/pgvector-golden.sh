@@ -49,21 +49,44 @@ trap cleanup EXIT
 
 die() { echo "REFUSING: $*" >&2; exit 1; }
 
+# .env values with COMPOSE dotenv semantics: raw `sed` passes through what
+# the compose parser strips — one pair of surrounding quotes and CR from
+# CRLF lines. Found live on this wrapper's first runs: the quoted
+# OPENAI_API_KEY reached the embeddings API with literal quotes (401
+# invalid_api_key — the key itself was fine), and a \r would poison any
+# value the same way. Both role passwords happen to be unquoted today;
+# the helper keeps the extraction correct if the operator quotes them.
+env_val() { # $1 = KEY name → the value compose would interpolate
+  local v
+  v=$(sed -n "s/^$1=//p" .env | head -n 1) || return 1
+  v="${v%$'\r'}"
+  case "$v" in
+    \"*\") v="${v#\"}"; v="${v%\"}" ;;
+    \'*\') v="${v#\'}"; v="${v%\'}" ;;
+  esac
+  printf '%s' "$v"
+}
+
 # --- preflights ---------------------------------------------------------------
 [ -f .env ] || die ".env not found (the wrapper runs on the operator host)"
-OPENAI_KEY=$(sed -n 's/^OPENAI_API_KEY=//p' .env)
-OWNER_PW=$(sed -n 's/^RAG_OWNER_PASSWORD=//p' .env)
-APP_PW=$(sed -n 's/^RAG_APP_PASSWORD=//p' .env)
+OPENAI_KEY=$(env_val OPENAI_API_KEY)
+OWNER_PW=$(env_val RAG_OWNER_PASSWORD)
+APP_PW=$(env_val RAG_APP_PASSWORD)
 [ -n "$OPENAI_KEY" ] || die "OPENAI_API_KEY missing/empty in .env — the gate needs query + corpus embeddings (disclosed)"
 [ -n "$OWNER_PW" ] || die "RAG_OWNER_PASSWORD missing in .env (the P4 two-role split)"
 [ -n "$APP_PW" ] || die "RAG_APP_PASSWORD missing in .env (the P4 two-role split)"
 dc exec $DB pg_isready -U rag -d rag >/dev/null 2>&1 || die "the compose db container is not running"
 
 echo "--- preflight: sample-KB files referenced by manifest.json (the live check b451d37 moved out of the hermetic suite) ---"
+# The manifest paths are extracted with sed, NOT host python: python on
+# Windows translates \n to \r\n on piped stdout, and a trailing \r makes
+# every [ -f ] test fail (found live on the wrapper's first run — the
+# preflight refused exactly as designed; the files were present).
 SAMPLE_MISSING=0
 while IFS= read -r sp; do
+  sp="${sp%$'\r'}"   # defensive: strip any CR before testing
   if [ -f "$sp" ]; then echo "  ok: $sp"; else echo "  MISSING: $sp"; SAMPLE_MISSING=1; fi
-done < <(python -c "import json;d=json.load(open('scripts/eval/pgvector_golden/manifest.json',encoding='utf-8'));[print(x['storage_path']) for x in d['sample_docs']]")
+done < <(sed -n 's/.*"storage_path": "\([^"]*\)".*/\1/p' scripts/eval/pgvector_golden/manifest.json)
 [ "$SAMPLE_MISSING" -eq 0 ] || die "sample-KB files missing — the gate must cover the real corpus (H6)"
 
 # --- DECISION 1 guard: dev `rag` BEFORE ---------------------------------------
@@ -95,8 +118,8 @@ dc run -d --name $APP --network $NET \
   -e APP_ENV=development -e RUN_MIGRATIONS_ON_STARTUP=false \
   -e ENABLE_WEB_FALLBACK=false \
   enterprise-agentic-rag-app:latest sleep infinity >/dev/null
-BLANKED=$(dc exec $APP printenv PINECONE_API_KEY | wc -c)
-echo "  PINECONE_API_KEY inside the container: $BLANKED byte(s) — blank (DECISION 2 proven)"
+BLANKED=$(dc exec $APP sh -c 'echo -n "${PINECONE_API_KEY}" | wc -c')
+echo "  PINECONE_API_KEY inside the container: $BLANKED byte(s) of content — blank (DECISION 2 proven)"
 
 echo "---- migrations (owner role) ----"
 dc exec -i $APP python - <<'PY' || die "migrations failed"

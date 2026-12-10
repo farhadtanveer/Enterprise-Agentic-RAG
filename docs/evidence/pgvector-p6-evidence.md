@@ -152,7 +152,43 @@ FAILED tests/test_golden_gate.py::test_gate_on_real_pgvector_world - FileNotF...
 
 (P6.3 test count: 512 + 12 new golden-gate tests = 524 expected.)
 
-## P6.4 — the live golden-gate run (appended after the run)
+## P6.4 — the live golden-gate run (2026-12-10)
 
-(to be filled by the P6.4 commit — the wrapper's live record and the
-verdict; the full question table lives in docs/evidence/pgvector-golden.md)
+Command: `bash scripts/verify/pgvector-golden.sh` (final of THREE runs —
+the two failures were wrapper-script-side only, disclosed in
+docs/evidence/pgvector-golden.md §"Honesty record": a host-side \r
+artifact in the preflight's path extraction, then the quoted-OPENAI_API_KEY
+dotenv-semantics gap; NO app code changed; zero embeddings billed by
+either failed run).
+
+| Check | Expected | Actual | Verdict |
+|---|---|---|---|
+| Sample-file preflight (the live check b451d37 owns) | both uploads/ files exist | ok / ok | PASS |
+| DECISION 2 structural proof | PINECONE_API_KEY blanked in the container | 0 byte(s) of content | PASS |
+| Migrations on the scratch DB | head (owner role) | alembic head reached | PASS |
+| Seed | golden-team + editor golden-member + 14 docs | 14 documents (2 group-scope), rows only | PASS |
+| Backfill (owner role, idempotent replace) | 14 backfilled, 0 skipped | **14 backfilled, 0 skipped**; 17 document_chunks rows | PASS |
+| THE GATE (DECISION #10) | 23/23 in top-k | **23/23 HIT — every expected document rank 1** (full table: docs/evidence/pgvector-golden.md) | **PASS** |
+| Dev `rag` guard BEFORE/AFTER (DECISION 1) | document_chunks 0 / documents 4, unchanged | 0 / 4 before == 0 / 4 after | PASS |
+| Scratch cleanup (trap) | rag_verify_golden dropped, container removed | no such database, no such container (post-run probes) | PASS |
+| Root-owned files | PASS | PASS | PASS |
+
+Embedding budget (all of P6): 40 real embeddings total — 17 corpus
+(backfill) + 23 queries (gate). ZERO LLM calls. ZERO Pinecone (nothing
+was reachable). The offline deliberate-MISS red-run (M-V10) plus this
+live PASS together satisfy "a gate that cannot fail is not a gate".
+
+**P6 is COMPLETE: P6.1 backfill CLI, P6.2 corpus+questions, P6.3
+seeder+runner+wrapper, P6.4 live PASS. STOP for Farhad's §12.3 review —
+P7 (the cutover flip) starts ONLY on his go.**
+
+P6/P7 reconciliation ledger (docs/tasks/pgvector-p6.md, unchanged):
+P6 resolved the backfill's actorless-write problem via the §5.3 owner
+bypass (DECISION #2) with no new Settings, and the CLI is reusable at P7.
+Still P7: the §A9.1 machinery removal (vectors-first → CASCADE proofs),
+the operator CLIs' pgvector reconciliation (they pass ORG_ONLY — RLS-
+denied for writes on pgvector), admin delete-ANY/purge-private
+degenerating to the documents-row CASCADE, legacy /api/chat+/api/ingest
+removal at B9. Not in P6 (by the task file): the §4 synthetic 100k
+benchmark (only if Farhad wants it before P9), hybrid (P9), any parity
+run (optional), ANY Pinecone interaction (DECISION 2).

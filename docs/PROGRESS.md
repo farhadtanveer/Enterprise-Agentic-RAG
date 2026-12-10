@@ -690,3 +690,30 @@ golden-question gate). No further session work until then.
 CI: every P5 push green — 47801215379 (87fa1cb), 47805613004 (b3de468),
 47807915232 (e2fb3a7), 47810582937 (0676309), 47815878416 (bdfb7c5) —
 test/sast/audit success each (evidence §CI updated).
+
+## 2026-12-10 — P6 COMPLETE (resumed session: hermetic fix + P6.3 + P6.4 live gate PASS)
+
+The 2026-12-07 session hit its limit mid-P6.3-prep. Resumed cleanly from
+PROGRESS + git log: no leftover containers or scratch DBs (rag_verify_*
+absent; dev `rag` 0 chunks / 4 docs exactly as P6.0 recorded). What the
+interrupted session left uncommitted was the ROOT-CAUSE fix for CI runs
+47837111533/47836038491 (cdd5ff7/b451d37 test-job failures: on CI,
+uploads/ existed only because earlier tests polluted it, un-skipping the
+golden-corpus sample-path check):
+
+| Step | Commit | Proven by |
+|---|---|---|
+| Hermetic upload_dir (finish the interrupted fix): autouse fixture pins settings.upload_dir into tmp_path for EVERY test | `af85377` | Full suite **512 passed / 3 skipped** BOTH modes; CI run 48512832259 **success** (first green since 0c2f0f1); no-root PASS |
+| P6.3 seeder + gate runner + live wrapper (RED→GREEN) | `455ef69` | RED executed first: **12/12 failed** (FileNotFoundError on all three absent files). GREEN: gate+corpus 16/16; full suite **524 passed / 3 skipped** (512+12) BOTH modes; no-root PASS. seed.py (privileged-engine world writer, idempotent, REFUSES dev `rag` — DECISION 1), run_golden_gate.py (DECISION #10 runner: context-shaped searches, expected∈top-k, markdown verdict, exit-code gated), pgvector-golden.sh (scratch rag_verify_golden: bootstrap via the CI-parity two-role path, PINECONE_API_KEY blanked with printed proof, sample-file preflight, trap drops the DB), conftest TOP_K=4 pin (H8 discipline) |
+| P6.4 LIVE gate (this commit) | (this commit) | `bash scripts/verify/pgvector-golden.sh` — **GATE PASS 23/23, every expected document rank 1** (top_k=4, pgvector ALONE). Scratch DB created → bootstrapped → seeded (14 docs: 12 synthetic org, 2 group, 2 sample-KB BY REFERENCE) → backfilled by the owner role (14/0 skipped, 17 chunks) → gated → DROPPED by the trap (post-run probes: no scratch DB, no container). Dev `rag` guard 0/4 BEFORE==AFTER (DECISION 1). PINECONE blanked 0 bytes (DECISION 2). ZERO LLM; **40 embeddings disclosed** (17 corpus + 23 queries; the two failed wrapper runs billed nothing — both were wrapper-side: a host-python \r artifact in the preflight, then the quoted-OPENAI_API_KEY compose-dotenv gap; role passwords unquoted → no cluster drift). Evidence: docs/evidence/pgvector-golden.md + docs/evidence/pgvector-p6-evidence.md (P6.0–P6.4) |
+
+## EXACT NEXT STEP
+
+**P6 COMPLETE — the golden-question gate PASSED live (23/23, all rank 1).
+STOP and report to Farhad.** He reviews docs/evidence/pgvector-golden.md
+(the §12.3 parity-phase checkpoint). P7 (the cutover flip: VECTOR_STORE
+default → pgvector, the §A9.1 machinery removal, the operator-CLI
+reconciliation) starts ONLY on his go — one phase per commit with the
+§12.3 checkpoints. The P6/P7 reconciliation ledger in
+docs/evidence/pgvector-p6-evidence.md lists exactly what stays open.
+Watch CI on the P6.4 commit; update the evidence §CI on confirmation.
