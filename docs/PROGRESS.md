@@ -787,3 +787,19 @@ checkpoint.
 | TWO REAL APP BUGS found by the live runs (invisible offline — fakes patch add_documents): (1) the legacy ingest route + the operator CLIs created the documents row in an UNCOMMITTED transaction while the chunk write ran on the STORE'S OWN connection — the RLS chunk policy JOINs `documents` and could not see it (InsufficientPrivilege), and the owner-backend CLI write hit the FK for the same reason → BOTH converted to the A5.1 TX1/TX2 shape (row durable before the chunk write; failure paths commit their 'failed' transitions; S2 semantics unchanged); (2) the legacy ingest response still called `len(ids)` on the P5 chunk-COUNT return → TypeError | (this commit) | b5/b6 re-runs green after each fix; full suite **534 passed / 3 skipped** BOTH modes |
 | Script-side fixes along the way (harness honesty): the D19 pin re-targeted (P5 renamed the seam param — access_context is NOT follow-up history); the b4 re-ingest probe now uses a REAL documents row (the FK/RLS both refuse phantom docs — fail-closed, twice confirmed); the g1/g2a audience probes run the hash embedder INLINE (the runtime image has NO pytest — b2's own CHECK) and their expected audience sets corrected to the REAL world (g1: bob=org+beta; g2a: bob=his private+CHECK 2's own copy+org; carol=org+her own copy) with k=50000 (hash ranking is arbitrary — top-k truncation made sets incomplete) | (this commit) | the runs above |
 | BATCH-level Pinecone guard: rag-v2 (5) + legacy (27) exact-id snapshots BYTE-IDENTICAL before/after the whole run batch — ZERO Pinecone writes across all seven runs | (this commit) | the diff of the two snapshots |
+
+## 2026-12-10 — P7.5 + P7.6 DONE (mutation pass 7/7 killed; evidence committed) — P7 COMPLETE
+
+| Step | Commit | Proven by |
+|---|---|---|
+| P7.5 the consolidated RLS mutation pass: scripts/mutation/run-pgvector-mutations.sh (A5.3 _lib.sh safety rules; every mutant — SQL ones included — runs against a THROWAWAY bootstrapped DB migrated from the MUTATED files; kill-proof selection = the RLS bypass/write-policy suite + the contract suite) | (this commit) | **7/7 KILLED, zero survivors, zero product changes** (every kill by an EXISTING test): M-V1 org branch, M-V2 owner-compare inverted, M-V3 is_active, M-V4 status gate, M-V5 identity skip, M-V6 the p_group_id shadowing reintroduced in the LIVE 0008 read-fn body (the PART 0 0.1 bug class — killed by the mandated group-A/B test), M-V7 the 0007 INSERT policy check neutralized (killed by the cross-audience write tests). Tree restored byte-identical; scratch dropped. M-V8/M-V9 explicitly P8; M-V10 killed in P6 (cited). Report: docs/review/pgvector-p7-mutation-report.md |
+| P7.6 evidence + ledger closure | (this commit) | docs/evidence/pgvector-p7-evidence.md: P7.0 probes, the flip (the five DECLARED opt-ins + the new default-path pool gate), 0009, the §A9.1 collapse, P7.3's actor reconciliation, the seven live runs (b5 12/0, b6 43/0, b2 72/0, b3 54/0, b4 22/0, g1 29/0, g2a 45/0), the TWO live-found app bugs (the uncommitted-row RLS/FK denial → A5.1 TX1/TX2 everywhere; the stale len(ids)), THE LEDGER CLOSURE TABLE (every P5/P6 item → its P7 resolution), the batch-level Pinecone guard (rag-v2 5 / legacy 27 byte-identical), the mutation report pointer, operator notes. Suite **534 passed / 3 skipped** BOTH modes |
+
+## EXACT NEXT STEP
+
+**P7 COMPLETE — STOP at the §12.3 checkpoint "Farhad approves cutover".**
+He reviews docs/evidence/pgvector-p7-evidence.md (the live-run table, the
+ledger closure, the mutation report). **P10 (Pinecone removal — DECISION
+#4: immediately after P7) starts ONLY on his go**; P8 (copy/replace +
+orphan CLI, M-V8/M-V9) and P9 (hybrid) follow per his sequencing. The
+rollback window (flip the default back) closes at P10 by design.
