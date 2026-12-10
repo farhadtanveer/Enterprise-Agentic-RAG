@@ -218,6 +218,12 @@ def test_legacy_ingest_creates_no_audit_db(db_session, tmp_path, monkeypatch):
 
     from app.api import routes as legacy_routes
 
+    # P7.3: the flow writes as the designated ACTIVE ADMIN — one must exist
+    from app.services import users as users_svc
+
+    users_svc.create_user(db_session, "privacy-pipeline-admin",
+                          password="a valid longer passphrase", role="admin")
+    db_session.commit()
     monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
     monkeypatch.setattr(legacy_routes.settings, "upload_dir", str(tmp_path / "uploads"))
     monkeypatch.chdir(tmp_path)  # any file write would have to land here

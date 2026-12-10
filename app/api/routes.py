@@ -79,6 +79,34 @@ def chat(payload: ChatRequest, request: Request, x_api_key: str = Header(default
 
 
 
+def _legacy_ingest_actor(db):
+    """P7 ledger reconciliation (docs/tasks/pgvector-p7.md P7.3; Farhad's
+    decision (a)): legacy /api/ingest is ADMIN-KEY-gated, and on the
+    pgvector default an ORG_ONLY chunk write is RLS-denied — so the write
+    carries ONE designated ACTIVE ADMIN as the honest actor (earliest
+    created; the org branch of the P4b chunk write policy). Fails CLOSED
+    with 503 when no active admin exists: there is never an actorless
+    write, and the check runs BEFORE any row or file is created."""
+    from sqlalchemy import select
+
+    from app.models.user import User
+    from app.services.access import AccessContext
+
+    admin_id = db.execute(
+        select(User.id)
+        .where(User.role == "admin", User.is_active.is_(True))
+        .order_by(User.created_at)
+        .limit(1)
+    ).scalar_one_or_none()
+    if admin_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail="No active admin exists to own this legacy ingest — "
+                   "bootstrap an admin first (python -m app.cli bootstrap-admin)",
+        )
+    return AccessContext(user=admin_id)
+
+
 @router.post("/ingest")
 async def ingest(
     file: UploadFile = File(...),
@@ -87,7 +115,10 @@ async def ingest(
 ):
     """Legacy admin ingest (D8): unchanged contract, but from B4 it routes
     through the documents flow — an org document with owner_id = NULL,
-    streamed under MAX_UPLOAD_MB, ACL metadata attached (§A7/§A10)."""
+    streamed under MAX_UPLOAD_MB, ACL metadata attached (§A7/§A10).
+    P7.3: the chunk write runs as the designated ACTIVE ADMIN (see
+    _legacy_ingest_actor) — never ORG_ONLY, which the RLS write policy
+    denies on the pgvector default."""
     # encode() so odd header bytes can't raise TypeError inside compare_digest
     if not secrets.compare_digest(
         x_admin_key.encode("utf-8"), settings.admin_api_key.encode("utf-8")
@@ -122,6 +153,11 @@ async def ingest(
     max_bytes = settings.max_upload_mb * 1024 * 1024
     if file.size is not None and file.size > max_bytes:
         raise HTTPException(status_code=413, detail="File exceeds MAX_UPLOAD_MB")
+
+    # P7.3: the actor gate runs AFTER every cheap client-error validation
+    # (client errors never depend on server state) and BEFORE any row or
+    # file is created — the fail-closed shape.
+    ingest_actor = _legacy_ingest_actor(db)
 
     doc = documents_service.create_document(
         db, scope="org", owner_id=None, display_name=display_name,
@@ -178,7 +214,7 @@ async def ingest(
         try:
             ids = add_documents(
                 chunks, doc_id=doc.id, scope="org", owner_id=None,
-                source_name=display_name, context=ORG_ONLY,
+                source_name=display_name, context=ingest_actor,
             )
         except Exception as exc:
             documents_service.mark_failed(db, doc, "ingest_failed")

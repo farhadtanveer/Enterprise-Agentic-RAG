@@ -163,6 +163,12 @@ def test_ingest_traversal_filename_is_sanitized(db_session, tmp_path, monkeypatc
     nothing is written outside the configured upload_dir."""
     from app.api import routes as legacy_routes
 
+    # P7.3: the flow writes as the designated ACTIVE ADMIN — one must exist
+    from app.services import users as users_svc
+
+    users_svc.create_user(db_session, "traversal-admin",
+                          password="a valid longer passphrase", role="admin")
+    db_session.commit()
     monkeypatch.setattr(legacy_routes.settings, "admin_api_key", ADMIN_KEY)
     uploads = tmp_path / "uploads"
     monkeypatch.setattr(legacy_routes.settings, "upload_dir", str(uploads))

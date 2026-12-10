@@ -27,6 +27,22 @@ PEER = ("203.0.113.5", 50000)
 ADMIN_KEY = "test-admin-key"
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _legacy_ingest_admin(db_session):
+    """P7.3: the legacy ingest writes as the designated ACTIVE ADMIN
+    (Farhad's decision (a) on the P5/P6 ledger) — this module's subject is
+    the upload PIPELINE, so every test seeds one admin; the 503 fail-closed
+    pin lives in tests/test_documents_b4.py."""
+    from app.services import users as users_svc
+
+    users_svc.create_user(db_session, "pipeline-admin", password="a valid longer passphrase",
+                          role="admin")
+    db_session.commit()
+
+
 @contextmanager
 def ingest_client(db_session, tmp_path, monkeypatch):
     from app.api import routes as legacy_routes

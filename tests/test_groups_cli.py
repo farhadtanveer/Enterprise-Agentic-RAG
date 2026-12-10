@@ -10,6 +10,7 @@ role are clean ValueErrors; ingest-group produces an ownerless group doc
 import pytest
 from click.testing import CliRunner
 from sqlalchemy import func, select
+from uuid import uuid4
 
 from app.cli import cli
 from app.models.audit_event import AuditEvent
@@ -155,11 +156,22 @@ def test_cli_create_group_add_remove(db_session, cli_runner):
 
 
 def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tmp_path, monkeypatch):
-    """The CLI ingest path hits the real vector store — faked here; the fake
-    asserts the STRICTLY prefixed group:<id> token reaches the metadata.
-    (Storage stays hermetic via conftest's _hermetic_upload_dir — the CLI's
-    settings.upload_dir write lands in tmp_path, never the repo default.)"""
-    from app.rag import vectorstore as vs
+    """The CLI ingest path writes through the OPERATOR BACKEND — faked
+    here; the fake asserts the write crossed it with the exact group
+    shape. (Storage stays hermetic via conftest's _hermetic_upload_dir —
+    the CLI's settings.upload_dir write lands in tmp_path, never the repo
+    default.)
+
+    P7 (declared rewrite of the P5.3 ORG_ONLY-context pin): on the
+    pgvector default an ORG_ONLY chunk write is RLS-DENIED (org writes
+    need an active-admin actor; group writes an ACTIVE-group editor) —
+    the P5/P6 ledger's operator-CLI reconciliation. The operator CLIs are
+    operator-era jobs (§5.3, DECISION #2): the backend is built on the
+    OWNER credential (test_operator_backend_resolves_the_owner_url pins
+    the URL resolution); the context stays ORG_ONLY, which the owner
+    bypass renders irrelevant on pgvector and the Pinecone adapter
+    ignores."""
+    import app.cli as cli_module
 
     _user(db_session, "ig-member")
     db_session.commit()
@@ -168,17 +180,15 @@ def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tm
 
     captured = {}
 
-    def fake_add_documents(chunks, *, doc_id, scope, owner_id, source_name,
-                           group_id=None, context=None):
-        captured.update(doc_id=doc_id, scope=scope, owner_id=owner_id,
-                        source_name=source_name, group_id=group_id,
-                        context=context)
-        for c in chunks:
-            c.metadata.update(doc_id=str(doc_id), scope=scope,
-                              read_access=[f"group:{group_id}"], source=source_name)
-        return ["v1"]
+    class _FakeBackend:
+        def add_chunks(self, chunks, *, doc_id, scope, owner_id, source_name,
+                       group_id=None, context=None):
+            captured.update(doc_id=doc_id, scope=scope, owner_id=owner_id,
+                            source_name=source_name, group_id=group_id,
+                            context=context)
+            return len(chunks)
 
-    monkeypatch.setattr(vs, "add_documents", fake_add_documents)
+    monkeypatch.setattr(cli_module, "_operator_backend", lambda: _FakeBackend())
 
     note = tmp_path / "ig-note.txt"
     note.write_text("Group one secret revenue figures.\n", encoding="utf-8")
@@ -192,10 +202,8 @@ def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tm
     assert str(captured["doc_id"]) == str(doc.id)
     assert doc.scope == "group"
     assert doc.owner_id is None       # C2: group docs are ownerless
-    # P5.3: the operator CLI is actorless — ORG_ONLY crosses the seam
-    from app.services.access import ORG_ONLY
-
-    assert captured["context"] is ORG_ONLY
+    # the write crossed the OPERATOR backend (the owner-credential path)
+    assert captured["scope"] == "group"
     assert doc.group_id == g.id
     assert captured["owner_id"] is None
     assert str(captured["group_id"]) == str(g.id)
@@ -204,3 +212,61 @@ def test_cli_ingest_group_creates_ownerless_group_doc(db_session, cli_runner, tm
     r = cli_runner.invoke(cli, ["ingest-group", "missing-group", str(note)])
     assert r.exit_code != 0
     assert "No active group" in r.output
+
+
+def test_operator_backend_resolves_the_owner_url(monkeypatch):
+    """P7 ledger reconciliation (§5.3, DECISION #2): the operator CLIs'
+    backend is built from ALEMBIC_DATABASE_URL (the OWNER role — the
+    sanctioned backfill/re-embed bypass), falling back to DATABASE_URL.
+    The Pinecone rollback adapter takes the same factory (resolver-only;
+    the context is ignored) — behavior identical there."""
+    import os
+
+    from app.rag import vector_backend
+
+    owner_url = ("postgresql+psycopg://rag_owner:pw@db:5432/operator_pin")
+    seen = {}
+
+    def fake_get_sessionmaker(url=None):
+        seen["url"] = url
+        return lambda: None  # never called — the adapter stores it only
+
+    monkeypatch.setenv("ALEMBIC_DATABASE_URL", owner_url)
+    import app.core.db as core_db
+
+    monkeypatch.setattr(core_db, "get_sessionmaker", fake_get_sessionmaker)
+    import app.cli as cli_module
+
+    backend = cli_module._operator_backend()
+    assert seen["url"] == owner_url, "the operator backend MUST use the owner URL"
+    # the fallback when ALEMBIC_DATABASE_URL is absent: DATABASE_URL
+    monkeypatch.delenv("ALEMBIC_DATABASE_URL", raising=False)
+    cli_module._operator_backend()
+    assert seen["url"] is None or seen["url"] != owner_url
+
+
+def test_default_backend_org_only_chunk_write_is_rls_denied(
+        db_session, joined_session_factory, admin_session):
+    """THE fail-closed CONTROL (why the owner path is required, not
+    theater): the identical chunk write as rag_app with the actorless
+    ORG_ONLY context — exactly what the operator CLIs crossed before the
+    reconciliation — is REFUSED by the P4b write policy (org writes need
+    an active-admin actor; ORG_ONLY has no user). Regression pin: this
+    denial is what the owner-engine bypass exists to supersede."""
+    from app.rag.vector_backend import PgVectorStore
+    from app.services.access import ORG_ONLY
+    from tests.test_vectorstore_contract import _HashEmbedder
+
+    doc = Document(scope="org", display_name="no-actor.txt",
+                   storage_path="s/n", checksum=uuid4().hex, size_bytes=10,
+                   status="indexed")
+    db_session.add(doc)
+    db_session.commit()
+
+    store = PgVectorStore(session_factory=joined_session_factory,
+                          embedder=_HashEmbedder())
+    with pytest.raises(Exception, match="row-level security"):
+        store.add_chunks(
+            [type("C", (), {"page_content": "x", "metadata": {}})()],
+            doc_id=doc.id, scope="org", owner_id=None, source_name="no-actor.txt",
+            group_id=None, context=ORG_ONLY)

@@ -35,6 +35,13 @@ def test_real_key_never_raises_even_in_production():
 def test_ingest_key_check(monkeypatch, tmp_path, db_session):
     # B4: legacy ingest routes through the documents flow, so it needs a DB
     # session — pinned to the rollback-per-test fixture, never the dev DB.
+    # P7.3: the flow also writes as the designated ACTIVE ADMIN — one must
+    # exist or the route answers 503 before this test's 200 path.
+    from app.models.user import User
+
+    db_session.add(User(username="admin-key-check-admin", password_hash="x",
+                        role="admin", is_active=True))
+    db_session.commit()
     s = get_settings()
     monkeypatch.setattr(s, "admin_api_key", "test-admin-key")
     monkeypatch.setattr(s, "upload_dir", str(tmp_path))

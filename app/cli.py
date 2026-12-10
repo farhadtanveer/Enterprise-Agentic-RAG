@@ -106,9 +106,24 @@ def unlock(username: str) -> None:
 # --- B4 document ingestion (operator) ----------------------------------------
 
 
+def _operator_backend():
+    """P7 ledger reconciliation (docs/tasks/pgvector-p7.md P7.3; §5.3,
+    DECISION #2): the operator ingest CLIs are operator-era jobs — the
+    backend is built on the OWNER credential (ALEMBIC_DATABASE_URL,
+    falling back to DATABASE_URL, the backfill pattern). On pgvector this
+    is the sanctioned owner bypass (an ORG_ONLY chunk write as rag_app is
+    RLS-denied — the fail-closed control in tests/test_groups_cli.py);
+    on the Pinecone rollback adapter the factory is resolver-only and the
+    context is ignored, so the CLIs behave identically there."""
+    from app.core.db import get_sessionmaker
+    from app.rag.vector_backend import get_vector_store_backend
+
+    owner_url = os.environ.get("ALEMBIC_DATABASE_URL") or get_settings().database_url
+    return get_vector_store_backend(get_sessionmaker(owner_url))
+
+
 def _ingest_one(db, *, path: Path, scope: str, owner_id, source_label: str,
                 group_id=None, uploaded_by=None) -> str:
-    from app.rag.vectorstore import add_documents
     from app.services import documents as docs_service
     from app.services.ingestion import (
         ContentRejected,
@@ -154,11 +169,12 @@ def _ingest_one(db, *, path: Path, scope: str, owner_id, source_label: str,
     doc.checksum = checksum
     db.flush()
     chunks = chunk_documents(load_file(dest))
-    # P5.3: operator CLIs are actorless — ORG_ONLY (the P7 ledger owns the
-    # pgvector-era reconciliation; Pinecone ignores the context)
-    add_documents(chunks, doc_id=doc.id, scope=scope, owner_id=owner_id,
-                  source_name=display_name, group_id=group_id,
-                  context=ORG_ONLY)
+    # P7.3: the write crosses the OPERATOR BACKEND (the owner credential —
+    # §5.3/DECISION #2); the context stays ORG_ONLY, which the owner bypass
+    # renders irrelevant on pgvector and the Pinecone adapter ignores.
+    _operator_backend().add_chunks(
+        chunks, doc_id=doc.id, scope=scope, owner_id=owner_id,
+        source_name=display_name, group_id=group_id, context=ORG_ONLY)
     docs_service.attach_ingest_result(db, doc, len(chunks))
     record_event(
         db, "document_uploaded", object_type="document", object_id=doc.id,

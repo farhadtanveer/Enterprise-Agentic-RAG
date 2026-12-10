@@ -339,6 +339,12 @@ def _ingest(client, tmp_path, name="policy.txt", content=POLICY_CONTENT):
 
 
 def test_legacy_ingest_creates_org_document(client, db_session, monkeypatch, tmp_path):
+    # P7.3: the flow writes as the designated ACTIVE ADMIN — one must exist
+    from app.models.user import User
+
+    db_session.add(User(username="legacy-flow-admin", password_hash="x",
+                        role="admin", is_active=True))
+    db_session.commit()
     monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
     uploads = tmp_path / "uploads"
     monkeypatch.setattr(legacy_routes.settings, "upload_dir", str(uploads))
@@ -370,10 +376,22 @@ def test_legacy_ingest_creates_org_document(client, db_session, monkeypatch, tmp
     assert ev.outcome == "ok" and ev.details["scope"] == "org"
 
 
-def test_legacy_ingest_names_no_actor_org_only(client, db_session, monkeypatch, tmp_path):
-    """P5.3: the legacy ingest is actorless — ORG_ONLY crosses the seam
-    (the pgvector-era reconciliation is the P7 ledger; legacy dies at B9)."""
-    from app.services.access import ORG_ONLY
+def test_legacy_ingest_writes_as_a_designated_active_admin(client, db_session, monkeypatch, tmp_path):
+    """P7 (DECLARED rewrite of test_legacy_ingest_names_no_actor_org_only —
+    Farhad's decision (a) on the P5/P6 ledger): on the pgvector default an
+    ORG_ONLY chunk write is RLS-denied, and the legacy /api/ingest route
+    is ADMIN-KEY-gated — so the write carries ONE designated ACTIVE ADMIN
+    as the honest actor (org write branch: active admin). Fails closed
+    with 503 when no active admin exists (next test)."""
+    from app.services.access import AccessContext
+
+    from app.models.user import User
+    from sqlalchemy import select as sa_select
+
+    admin = User(username="legacy-ingest-admin", password_hash="x",
+                 role="admin", is_active=True)
+    db_session.add(admin)
+    db_session.commit()
 
     monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
     uploads = tmp_path / "uploads"
@@ -394,7 +412,29 @@ def test_legacy_ingest_names_no_actor_org_only(client, db_session, monkeypatch, 
     monkeypatch.setattr(legacy_routes, "add_documents", fake_add)
     r = _ingest(client, tmp_path)
     assert r.status_code == 200, r.text
-    assert captured["context"] is ORG_ONLY
+    assert captured["context"] == AccessContext(admin.id), (
+        "the legacy ingest must write as the designated ACTIVE ADMIN "
+        "(RLS org branch) — never ORG_ONLY (denied) and never an admin "
+        "that does not exist")
+    # the designated admin is an ACTIVE ADMIN in the DB
+    assert db_session.execute(
+        sa_select(User.id).where(User.id == admin.id,
+                                 User.role == "admin", User.is_active.is_(True))
+    ).scalar_one() is not None
+
+
+def test_legacy_ingest_fails_closed_without_an_active_admin(client, db_session, monkeypatch, tmp_path):
+    """DECISION (a)'s fail-closed half: with NO active admin, the legacy
+    ingest answers 503 BEFORE creating a document row or a file — there is
+    never an actorless write and no orphaned half-ingest."""
+    monkeypatch.setattr(legacy_routes.settings, "admin_api_key", "test-admin-key")
+    uploads = tmp_path / "uploads"
+    monkeypatch.setattr(legacy_routes.settings, "upload_dir", str(uploads))
+    # no users at all (the truncate-per-test fixture starts empty)
+    r = _ingest(client, tmp_path)
+    assert r.status_code == 503, r.text
+    assert db_session.execute(select(Document)).scalars().all() == []
+    assert not any(p.is_file() for p in uploads.rglob("*")) if uploads.exists() else True
 
 
 def test_legacy_ingest_rejects_oversize_early_and_mid_stream(client, db_session, monkeypatch, tmp_path):
