@@ -42,6 +42,10 @@ os.environ["MAX_CONVERSATIONS_PER_USER"] = "100"
 # asserts BOTH, so a developer .env must never move them.
 os.environ["VECTOR_STORE"] = "pinecone"
 os.environ["EMBEDDING_DIMENSIONS"] = "1536"
+# P6.3: the golden-gate tests lean on top_k (the DECISION #10 pass rule is
+# "expected doc IN top-k"; their deterministic worlds seed ≤ top_k visible
+# documents) — pinned to the code default like every other relied-on setting.
+os.environ["TOP_K"] = "4"
 
 import pytest
 from pathlib import Path
